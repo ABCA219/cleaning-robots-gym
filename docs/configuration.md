@@ -33,7 +33,7 @@ The paper's discrete SAC uses a separate PyTorch checkpoint format.
 
 ## Train on a saved viewer configuration
 
-Install the research extra with `python -m pip install "cleaning-robots-gym[research]==0.1.0a2"` or use `python -m pip install ".[research]"` from the repository root.
+Install the research extra from the repository root with `python -m pip install ".[research]"`.
 Save a layout as `scenario.json` in the viewer. The benchmark already
 scales the policy inputs to `[-1, 1]`.
 

@@ -8,10 +8,10 @@ A [Gymnasium](https://gymnasium.farama.org/) environment for a robot that naviga
 
 ## Try the desktop viewer
 
-Use Python 3.10 or newer with Tkinter. Install from PyPI with the command below. To install from a checkout, run `python -m pip install ".[render]"` in the repository root.
+Use Python 3.10 or newer with Tkinter. Run these commands from the repository root.
 
 ```bash
-python -m pip install "cleaning-robots-gym[render]==0.1.0a2"
+python -m pip install ".[render]"
 cleaning-robots-viewer
 ```
 
@@ -26,7 +26,7 @@ cleaning-robots-viewer --config scenario.json
 
 ## Use it from Python
 
-Install the base package with `python -m pip install cleaning-robots-gym==0.1.0a2`. The viewer and training use the same simulator. The default is the 7 × 7 dynamic preset. Select `scenario="dynamic"` for the paper's model with recurring dirt or `scenario="static"` for the control. The example below changes the grid, local view, dirt dynamics, and battery.
+Install the base package with `python -m pip install .`. The viewer and training use the same simulator. The default is the 7 × 7 dynamic preset. Select `scenario="dynamic"` for the paper's model with recurring dirt or `scenario="static"` for the control. The example below changes the grid, local view, dirt dynamics, and battery.
 
 ```python
 import json
@@ -65,7 +65,7 @@ with gym.make("CleaningRobots-v0", config=config) as env:
 Use the same configuration for [PPO training](docs/configuration.md#train-on-a-saved-viewer-configuration) and playback. Save the checkpoint as `model.zip` and run:
 
 ```bash
-python -m pip install "cleaning-robots-gym[research]==0.1.0a2"
+python -m pip install ".[research]"
 cleaning-robots-viewer --config scenario.json --algorithm ppo --model model.zip --seed 2026
 ```
 
