@@ -31,6 +31,11 @@ Use `--policy-mode argmax` for deterministic predictions and
 viewer loads Stable-Baselines3 ZIP checkpoints and SB3-Contrib TRPO.
 The paper's discrete SAC uses a separate PyTorch checkpoint format.
 
+In the desktop viewer, **Dynamics** exposes `local_view_size` as rows and
+columns and `max_steps` as episode timesteps. **Apply & reset** starts a new
+episode, and **Save config** includes both settings. Keep the observation
+window and its ordering consistent with the checkpoint's training config.
+
 ## Train on a saved viewer configuration
 
 Install the research extra from the repository root with `python -m pip install ".[research]"`.

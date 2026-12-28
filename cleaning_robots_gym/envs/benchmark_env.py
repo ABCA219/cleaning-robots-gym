@@ -253,6 +253,7 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
         self.render_mode = render_mode
         self._renderer = None
         self.render_source = "External controller"
+        self.render_trail = []
         self.render_layout = "Custom layout"
         if config_path is not None or config_name is not None:
             if config_path is not None:

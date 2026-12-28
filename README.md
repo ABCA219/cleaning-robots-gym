@@ -17,8 +17,9 @@ cleaning-robots-viewer
 
 1. Click **Play** for random actions, or select an action and click **Step**.
 2. Select **Custom layout**, set the grid size and seed, then click **Edit layout** to place the dock and obstacles. Click **Apply & reset**.
-3. Open **Dynamics** to change movement, dirt accumulation, cleaning capacity, or charging. Try increasing the expected dirt events per step from `0.18` to `0.3` and click **Apply & reset**.
-4. Use **Load config** to open your training JSON, YAML or benchmark manifest. **Save config** exports the scenario and seed for training or replay.
+3. Open **Dynamics** to set the local observation rows and columns, episode timesteps, and simulation parameters. Click **Apply & reset**. When replaying a saved policy, use the same observation window as training.
+4. Use **Load config** to open a `.json`, `.yaml`, or `.yml` training config, viewer export, or benchmark manifest. **Save config** exports the active scenario and seed as JSON.
+5. Select **Speed** in steps per second and switch **Trace** on to see recent moves. The timeline seeks within the steps already simulated. Press **Play** or **Step** after seeking to continue from that point with the selected controller.
 
 ```bash
 cleaning-robots-viewer --config scenario.json

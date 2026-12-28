@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import sys
 import json
 from numbers import Integral
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -14,6 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 import gymnasium as gym
 import numpy as np
 from PIL import Image, ImageTk
+from yaml import YAMLError
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,6 +25,9 @@ from cleaning_robots_gym.envs.common.defaults import ACTION_LABELS, LOCAL_OFFSET
 from cleaning_robots_gym.envs.rendering import CleaningRobotRenderer
 from cleaning_robots_gym.utils.config import load_viewer_config
 from cleaning_robots_gym.utils.layouts import validate_layout
+
+
+PLAYBACK_RATES = (2, 10, 50, 200, 1000)
 
 
 class LayoutEditor:
@@ -115,7 +121,7 @@ class LayoutEditor:
 
 
 class DynamicsEditor:
-    """Edit the active environment's movement and dirt settings."""
+    """Edit the active environment's dynamics and observation window."""
 
     def __init__(self, parent, config, on_apply):
         self.on_apply = on_apply
@@ -142,8 +148,19 @@ class DynamicsEditor:
             self.fields[key] = variable
             self.add_field(panel, row, label, variable)
 
+        rows, cols = config.local_view_size
+        self.local_rows = tk.StringVar(self.window, value=str(rows))
+        self.local_cols = tk.StringVar(self.window, value=str(cols))
+        self.max_steps = tk.StringVar(self.window, value=str(config.max_steps))
+        row = len(self.fields)
+        self.add_field(panel, row, "Local observation rows", self.local_rows)
+        self.add_field(panel, row + 1, "Local observation columns", self.local_cols)
+        self.add_field(panel, row + 2, "Episode timesteps", self.max_steps)
+        ttk.Label(panel, text="Use positive integers. Match the training window for a saved policy.",
+                  wraplength=340).grid(row=row + 3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
         controls = ttk.Frame(panel)
-        controls.grid(row=len(self.fields), column=0, columnspan=2, sticky="e", pady=(12, 0))
+        controls.grid(row=row + 4, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(controls, text="Cancel", command=self.window.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(controls, text="Apply & reset", command=self.apply).pack(side="right")
 
@@ -154,7 +171,12 @@ class DynamicsEditor:
 
     def apply(self):
         try:
-            self.on_apply({key: value.get() for key, value in self.fields.items()})
+            options = {key: value.get() for key, value in self.fields.items()}
+            options["local_view_size"] = (
+                int(self.local_rows.get()), int(self.local_cols.get())
+            )
+            options["max_steps"] = int(self.max_steps.get())
+            self.on_apply(options)
         except (ValueError, tk.TclError) as exc:
             message = "Enter a number in each field." if isinstance(exc, tk.TclError) else str(exc)
             messagebox.showerror("Invalid dynamics", message, parent=self.window)
@@ -190,8 +212,12 @@ class PolicyViewer:
         self.photo = None
         self.action = tk.StringVar(value="Policy")
         self.source = tk.StringVar(value=self.policy_label)
-        self.speed = tk.DoubleVar(value=2.0)
-        self.speed_label = tk.StringVar(value="2 steps/s")
+        self.speed = tk.StringVar(value="2 steps/s")
+        self.trace_on = False
+        self.trace = deque(maxlen=3 * max(self.env.unwrapped.rows, self.env.unwrapped.cols))
+        self.history = []
+        self.timeline_step = tk.DoubleVar(value=0)
+        self.step_label = tk.StringVar()
         active = self.env.unwrapped
         self.applied_mode = self.mode_for_config(active.config)
         self.layout_mode = tk.StringVar(value=self.applied_mode)
@@ -238,6 +264,9 @@ class PolicyViewer:
             control.pack(side="left", padx=(0, 14))
             self.size_inputs.append(control)
         self.update_layout_controls()
+        ttk.Label(root, padding=(18, 3),
+                  text="Load config: .json, .yaml, or .yml (training config, viewer export, or benchmark manifest)."
+                  ).pack(anchor="w")
 
         bar = ttk.Frame(root, padding=(18, 12))
         bar.pack(fill="x")
@@ -254,19 +283,39 @@ class PolicyViewer:
         self.step_button.pack(side="left", padx=4)
         ttk.Button(bar, text="Save PNG", command=self.save).pack(side="right")
 
-        speed_bar = ttk.Frame(root, padding=(18, 0, 18, 8))
-        speed_bar.pack(fill="x")
-        ttk.Label(speed_bar, text="Speed").pack(side="left", padx=(0, 12))
-        ttk.Scale(speed_bar, from_=0.5, to=8, variable=self.speed, command=self.update_speed).pack(side="left", fill="x", expand=True)
-        ttk.Label(speed_bar, textvariable=self.speed_label, width=12).pack(side="left", padx=(12, 0))
+        playback = ttk.Frame(root, padding=(18, 0, 18, 8))
+        playback.pack(fill="x")
+        ttk.Label(playback, text="Speed").pack(side="left", padx=(0, 6))
+        speed = ttk.Combobox(playback, textvariable=self.speed, width=13, state="readonly",
+                             values=[f"{rate} steps/s" for rate in PLAYBACK_RATES])
+        speed.pack(side="left", padx=(0, 14))
+        speed.bind("<<ComboboxSelected>>", self.change_speed)
+        ttk.Label(playback, text="Timeline").pack(side="left", padx=(0, 6))
+        self.timeline = ttk.Scale(playback, from_=0, to=1, variable=self.timeline_step)
+        self.timeline.pack(side="left", fill="x", expand=True)
+        self.timeline.bind("<ButtonPress-1>", lambda _: self.pause())
+        self.timeline.bind("<ButtonRelease-1>", self.seek)
+        self.timeline.bind("<KeyRelease>", self.seek)
+        ttk.Label(playback, textvariable=self.step_label, width=22).pack(side="left", padx=(10, 0))
+        self.trace_button = ttk.Button(playback, text="Trace: Off", command=self.toggle_trace)
+        self.trace_button.pack(side="right")
         self.canvas = tk.Canvas(root, background="#f6f7f9", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.paint)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.reset()
 
-    def update_speed(self, _=None):
-        self.speed_label.set(f"{self.speed.get():.1f} steps/s")
+    def change_speed(self, _=None):
+        self.next_step_at = monotonic()
+        self.refresh()
+
+    def playback_rate(self):
+        return int(self.speed.get().split()[0])
+
+    def toggle_trace(self):
+        self.trace_on = not self.trace_on
+        self.trace_button.configure(text="Trace: On" if self.trace_on else "Trace: Off")
+        self.refresh()
 
     def update_layout_controls(self, _=None):
         mode = self.layout_mode.get()
@@ -373,6 +422,8 @@ class PolicyViewer:
         self.custom_obstacles = list(active.obstacles)
         self.obstacle_count.set(len(active.obstacles))
         self.update_layout_controls()
+        self.history.clear()
+        self.trace = deque(maxlen=3 * max(active.rows, active.cols))
         self.finished = False
         self.play_button.state(["!disabled"])
         self.step_button.state(["!disabled"])
@@ -389,14 +440,17 @@ class PolicyViewer:
                 messagebox.showerror("Save failed", str(exc), parent=self.root)
 
     def load_config(self):
-        path = filedialog.askopenfilename(parent=self.root, filetypes=[("JSON", "*.json")])
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Load training config, viewer export, or benchmark manifest",
+            filetypes=[("Configuration files", ("*.json", "*.yaml", "*.yml"))],
+        )
         if not path:
             return
         self.pause()
         try:
             config, seed = load_viewer_config(path)
             self.replace_environment(config, None, seed, merge=False)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, YAMLError) as exc:
             messagebox.showerror("Invalid configuration", str(exc), parent=self.root)
 
     def pause(self):
@@ -408,63 +462,108 @@ class PolicyViewer:
 
     def reset(self):
         self.pause()
+        self.history.clear()
+        self.restart_episode()
+        self.refresh()
+
+    def restart_episode(self):
         self.obs, _ = self.env.reset(seed=self.seed)
         self.env.action_space.seed(self.seed)
         if self.model is not None:
             self.model.set_random_seed(self.policy_seed)
         self.finished = False
+        self.trace.clear()
         self.play_button.state(["!disabled"])
         self.step_button.state(["!disabled"])
+
+    def seek(self, _=None):
+        target = min(len(self.history), round(self.timeline_step.get()))
+        if target == self.env.unwrapped.steps:
+            return
+        self.pause()
+        # Replay controller choices from the reset seed to recover the simulator and policy RNG.
+        if target < self.env.unwrapped.steps:
+            self.restart_episode()
+        for choice in self.history[self.env.unwrapped.steps:target]:
+            self.transition(choice)
         self.refresh()
 
     def toggle(self):
         if self.running:
             self.pause()
-        elif not self.finished:
+        else:
+            if self.finished:
+                self.reset()
             self.running = True
             self.play_button.configure(text="Pause")
+            self.next_step_at = monotonic()
             self.tick()
 
     def tick(self):
         self.timer = None
         if self.running:
-            self.advance()
+            now = monotonic()
+            interval = 1 / self.playback_rate()
+            # Batch simulation steps and render at most once per UI tick.
+            count = min(50, int((now - self.next_step_at) / interval) + 1) if now >= self.next_step_at else 0
+            if count:
+                self.next_step_at += count * interval
+                self.advance(count)
             if self.running:
-                self.timer = self.root.after(max(1, int(1000 / self.speed.get())), self.tick)
+                delay = max(33, int(1000 * (self.next_step_at - monotonic())))
+                self.timer = self.root.after(delay, self.tick)
 
     def step_once(self):
         self.pause()
         self.advance()
 
-    def advance(self):
+    def advance(self, count=1):
         if self.finished:
             return
         try:
             choice = self.action.get()
-            if choice != "Policy":
-                action = self.env.unwrapped.ACTIONS.index(self.action_choices[choice])
-            elif self.model is None:
-                action = self.env.action_space.sample()
-            else:
-                deterministic = self.policy_mode == "argmax" or self.algorithm == "dqn"
-                action, _ = self.model.predict(self.obs, deterministic=deterministic)
-                if self.algorithm != "sac":
-                    action = int(np.asarray(action).item())
-            self.obs, _, terminated, truncated, _ = self.env.step(action)
-            self.finished = terminated or truncated
-            if self.finished:
-                self.pause()
-                self.play_button.state(["disabled"])
-                self.step_button.state(["disabled"])
+            del self.history[self.env.unwrapped.steps:]
+            for _ in range(count):
+                self.transition(choice)
+                self.history.append(choice)
+                if self.finished:
+                    break
             self.refresh()
         except Exception as exc:
             self.pause()
             messagebox.showerror("Simulation error", str(exc), parent=self.root)
 
+    def transition(self, choice):
+        active = self.env.unwrapped
+        previous = tuple(active.pos)
+        if choice != "Policy":
+            action = active.ACTIONS.index(self.action_choices[choice])
+        elif self.model is None:
+            action = self.env.action_space.sample()
+        else:
+            deterministic = self.policy_mode == "argmax" or self.algorithm == "dqn"
+            action, _ = self.model.predict(self.obs, deterministic=deterministic)
+            if self.algorithm != "sac":
+                action = int(np.asarray(action).item())
+        self.obs, _, terminated, truncated, _ = self.env.step(action)
+        current = tuple(active.pos)
+        self.trace.append((previous, current) if current != previous and active.depletion_position is None else None)
+        self.finished = terminated or truncated
+        if self.finished:
+            self.pause()
+            self.step_button.state(["disabled"])
+
     def refresh(self):
         source = self.policy_label if self.action.get() == "Policy" else "Manual control"
         self.source.set(source)
-        self.env.unwrapped.render_source = source
+        active = self.env.unwrapped
+        active.render_source = source
+        self.timeline.configure(to=max(1, len(self.history)),
+                                state="normal" if self.history else "disabled")
+        self.timeline_step.set(active.steps)
+        self.step_label.set(f"Step {active.steps:,} / {active.max_steps:,}")
+        trail_length = min(self.trace.maxlen, max(8, 3 * self.playback_rate()))
+        active.render_trail = [move for move in list(self.trace)[-trail_length:] if move] if self.trace_on else []
         self.frame = Image.fromarray(self.env.render())
         self.paint()
 
@@ -620,7 +719,7 @@ def main(argv=None):
     if path is not None:
         try:
             initial_config, seed = load_viewer_config(path)
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError, YAMLError) as exc:
             parser.error(str(exc))
     if args.seed is not None:
         seed = args.seed

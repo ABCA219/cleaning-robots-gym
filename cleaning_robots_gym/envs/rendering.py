@@ -423,18 +423,8 @@ class CleaningRobotRenderer:
                 tint.fill((*colors["observation"], 14))
                 surface.blit(tint, inner.topleft)
             pygame.draw.rect(surface, colors["grid"], rect, width=1, border_radius=11)
-            robot_is_interpolating = (
-                env.previous_position is not None
-                and env.previous_position != env.pos
-                and env.depletion_position is None
-                and robot_progress < 0.999
-            )
             if pos == env.pos:
                 pygame.draw.rect(surface, colors["accent"], rect.inflate(-4, -4), width=3, border_radius=12)
-                if not robot_is_interpolating:
-                    draw_robot(inner)
-                    if pos in docks:
-                        draw_dock_badge(inner)
 
         grid_left = margin + axis_gutter
         grid_top = margin + header_height + axis_gutter
@@ -485,6 +475,25 @@ class CleaningRobotRenderer:
                 if env.depletion_position == (row, col):
                     draw_boom(rect.inflate(-12, -12), boom_phase)
 
+        trail = getattr(env, "render_trail", ())
+        for index, (start, end) in enumerate(trail, start=1):
+            opacity = 0.35 + 0.65 * index / len(trail)
+            color = tuple(round(base + opacity * (accent - base))
+                          for base, accent in zip(colors["accent_soft"], colors["accent"]))
+            pygame.draw.line(surface, color, cell_rect(start).center, cell_rect(end).center, width=3)
+
+        robot_is_interpolating = (
+            env.previous_position is not None
+            and env.previous_position != env.pos
+            and env.depletion_position is None
+            and robot_progress < 0.999
+        )
+        if not robot_is_interpolating:
+            robot_rect = cell_rect(env.pos).inflate(-9, -9)
+            draw_robot(robot_rect)
+            if env.pos in docks:
+                draw_dock_badge(robot_rect)
+
         if env.collision_position is not None:
             collision_pos = env.collision_position
             if inside(collision_pos):
@@ -503,12 +512,7 @@ class CleaningRobotRenderer:
                     collision_rect.centerx = current_rect.right - 4
             draw_collision(collision_rect, collision_phase)
 
-        if (
-            env.previous_position is not None
-            and env.previous_position != env.pos
-            and env.depletion_position is None
-            and robot_progress < 0.999
-        ):
+        if robot_is_interpolating:
             start_rect = cell_rect(env.previous_position).inflate(-9, -9)
             end_rect = cell_rect(env.pos).inflate(-9, -9)
             start_center = start_rect.center

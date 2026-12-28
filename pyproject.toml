@@ -1,6 +1,6 @@
 [project]
 name = "cleaning-robots-gym"
-version = "0.1.0a2"
+version = "0.1.0a3"
 description = "Gymnasium-compatible MDP environment for autonomous cleaning robot reinforcement learning."
 readme = "README.md"
 license = "MIT"
