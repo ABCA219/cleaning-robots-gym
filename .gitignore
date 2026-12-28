@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.venv_trace/
+.release-venv/
+.testpypi-venv/
+.kaggle-venv/
+/logs/
+/scripts/logs/
+build/
+dist/
+*.egg-info/
+*.mp4
+
+# Local manuscript drafts and internal review notes
+/paper/
+docs/paper/
+docs/meeting_followup*.md
+
+# Local report narrative excluded from publication
+penjelasan_hasil.md
+tmp/
+experiments/reports/*preview*.png
+
+# Research archive kept outside the publication checkout
+/experiments/

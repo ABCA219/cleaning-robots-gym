@@ -1,0 +1,68 @@
+[project]
+name = "cleaning-robots-gym"
+version = "0.1.0a2"
+description = "Gymnasium-compatible MDP environment for autonomous cleaning robot reinforcement learning."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "gymnasium>=0.29.1,<1.3.0",
+    "numpy>=1.21.0",
+    "PyYAML>=6.0.0",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.scripts]
+cleaning-robots-viewer = "cleaning_robots_gym.__main__:viewer_cli"
+
+[project.optional-dependencies]
+render = ["pygame>=2.5.0", "matplotlib>=3.4.0", "Pillow>=9.1.0"]
+video = ["gymnasium>=1.2.0", "pygame>=2.5.0", "matplotlib>=3.4.0", "moviepy>=2.1.1", "Pillow>=9.1.0"]
+research = [
+    "gymnasium>=1.2.0",
+    "matplotlib>=3.4.0",
+    "pygame>=2.5.0",
+    "Pillow>=9.1.0",
+    "moviepy>=2.1.1",
+    "pandas>=1.3.0",
+    "torch>=2.0.0",
+    "stable-baselines3>=2.3.0",
+    "sb3-contrib>=2.3.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+exclude = ["**/__pycache__/**", "**/*.py[cod]", "/experiments/**", "/paper/**"]
+include = [
+    "/cleaning_robots_gym/**",
+    "/scripts/tools/check_distribution.py",
+    "/scripts/tools/check_installation.py",
+    "/scripts/tools/record_video.py",
+    "/examples/**",
+    "/docs/benchmark-appendix.md",
+    "/docs/configuration.md",
+    "/docs/media/cleaning-robots-v0.gif",
+    "/docs/media/cleaning-robots-v0.png",
+    "/README.md",
+    "/pyproject.toml",
+    "/requirements.txt",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/CITATION.cff",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["cleaning_robots_gym"]
+exclude = ["**/__pycache__/**", "**/*.py[cod]"]
