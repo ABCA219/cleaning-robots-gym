@@ -31,30 +31,30 @@ class CleaningRobotRenderer:
         return pygame
 
     def _render_ansi(self, env) -> str:
-        if env._current_state is None:
+        if env.pos is None:
             return "Environment not initialized. Call reset() first.\n"
 
-        state = env._current_state
         rows = []
-        for row in range(1, env.grid_rows + 1):
+        docks = set(env.docks)
+        for row in range(1, env.rows + 1):
             tokens = []
-            for col in range(1, env.grid_cols + 1):
+            for col in range(1, env.cols + 1):
                 pos = (row, col)
-                if pos == state.robot_pos:
+                if pos == env.pos:
                     token = "R"
-                elif pos == env.dock_pos:
+                elif pos in docks:
                     token = "D"
-                elif pos in set(state.obstacles):
+                elif pos in env.obstacles:
                     token = "O"
                 else:
-                    level = int(state.dirt[env.cell_to_idx[pos]])
-                    token = "." if level == 0 else str(level)
+                    level = env.dirt[pos]
+                    token = "." if level == 0 else f"{level:.3g}"
                 tokens.append(token)
             rows.append(" ".join(tokens))
         return (
             "\n".join(rows)
-            + f"\nstep={env._step_count} battery={state.battery} "
-            + f"total_dirt={sum(state.dirt)}\n"
+            + f"\nstep={env.steps} battery={env.battery} "
+            + f"total_dirt={sum(env.dirt.values())}\n"
         )
 
     def _render_frame(
@@ -66,7 +66,7 @@ class CleaningRobotRenderer:
         collision_phase: float = 1.0,
         show_home: bool = False,
     ) -> np.ndarray:
-        if env._current_state is None:
+        if env.pos is None:
             raise RuntimeError("Environment not initialized. Call reset() first.")
 
         pygame = self._load_pygame()
@@ -78,7 +78,9 @@ class CleaningRobotRenderer:
             self._title_font = pygame.font.SysFont("segoeui", 24, bold=True)
             self._mono_font = pygame.font.SysFont("consolas", 16, bold=True)
 
-        cell_size = max(28, min(76, 532 // max(env.grid_rows, env.grid_cols)))
+        cell_size = max(28, min(76, 532 // max(env.rows, env.cols)))
+        local_offsets = set(env.LOCAL_OFFSETS)
+        docks = set(env.docks)
         # Cell contents are drawn inside rect.inflate(-9, -9); icon geometry is
         # defined at this size and scaled so the legend reuses the same drawers.
         icon_ref_size = 67
@@ -86,9 +88,9 @@ class CleaningRobotRenderer:
         header_height = 72
         side_panel_width = 352
         axis_gutter = 24
-        grid_width = env.grid_cols * cell_size
+        grid_width = env.cols * cell_size
         map_width = max(440, grid_width)
-        grid_height = env.grid_rows * cell_size
+        grid_height = env.rows * cell_size
         width = margin * 3 + axis_gutter + map_width + side_panel_width
         # Keep clear breathing room between the two-line dirt scale labels and
         # the controller status at the bottom of the side panel.
@@ -97,7 +99,6 @@ class CleaningRobotRenderer:
         surface = pygame.Surface((width, height), pygame.SRCALPHA)
         surface.fill((246, 247, 249))
 
-        state = env._current_state
         robot_progress = float(np.clip(robot_progress, 0.0, 1.0))
         ui_progress = float(np.clip(ui_progress, 0.0, 1.0))
         boom_phase = float(np.clip(boom_phase, 0.0, 1.0))
@@ -406,40 +407,41 @@ class CleaningRobotRenderer:
             base_color = colors["tile_alt"] if (pos[0] + pos[1]) % 2 == 0 else colors["tile"]
             pygame.draw.rect(surface, base_color, rect, border_radius=11)
             inner = rect.inflate(-9, -9)
-            if pos == env._previous_robot_pos and pos != state.robot_pos:
+            if pos == env.previous_position and pos != env.pos:
                 pygame.draw.rect(surface, colors["tile_seen"], inner, border_radius=10)
-            if pos == env.dock_pos:
-                draw_dock(inner, occupied=pos == state.robot_pos)
-            elif pos in set(state.obstacles):
+            if pos in docks:
+                draw_dock(inner, occupied=pos == env.pos)
+            elif pos in env.obstacles:
                 draw_obstacle(inner)
             else:
-                dirt_value = float(state.dirt[env.cell_to_idx[pos]])
-                if env.dirt_mode == "continuous":
-                    dirt_value = 3 * dirt_value / env.dmax
+                dirt_value = 3 * env.dirt[pos] / env.config.dmax
                 draw_dirt(inner, dirt_value)
-            if (pos[0] - state.robot_pos[0], pos[1] - state.robot_pos[1]) in env.LOCAL_OFFSETS:
-                # A light information tint keeps the 3x3 field visible without
+            if (pos[0] - env.pos[0], pos[1] - env.pos[1]) in local_offsets:
+                # A light information tint keeps the local field visible without
                 # obscuring the dirt-scale colours underneath it.
                 tint = pygame.Surface(inner.size, pygame.SRCALPHA)
                 tint.fill((*colors["observation"], 14))
                 surface.blit(tint, inner.topleft)
             pygame.draw.rect(surface, colors["grid"], rect, width=1, border_radius=11)
             robot_is_interpolating = (
-                env._previous_robot_pos is not None
-                and env._previous_robot_pos != state.robot_pos
-                and not env._last_manual_reset
+                env.previous_position is not None
+                and env.previous_position != env.pos
+                and env.depletion_position is None
                 and robot_progress < 0.999
             )
-            if pos == state.robot_pos:
+            if pos == env.pos:
                 pygame.draw.rect(surface, colors["accent"], rect.inflate(-4, -4), width=3, border_radius=12)
                 if not robot_is_interpolating:
                     draw_robot(inner)
-                    if pos == env.dock_pos:
+                    if pos in docks:
                         draw_dock_badge(inner)
 
         grid_left = margin + axis_gutter
         grid_top = margin + header_height + axis_gutter
         panel_left = grid_left + map_width + margin
+
+        def inside(pos):
+            return 1 <= pos[0] <= env.rows and 1 <= pos[1] <= env.cols
 
         def cell_rect(pos):
             row, col = pos
@@ -460,8 +462,7 @@ class CleaningRobotRenderer:
 
         draw_text("CleaningRobots-v0", (margin, 11), colors["text"], self._title_font)
         draw_text("Full map", (margin, 49), colors["muted"], self._small_font)
-        continuous_dirt = env.dirt_mode == "continuous"
-        dynamic_dirt = env.dirt_increment_mean > 0 if continuous_dirt else np.any(env.rho[:3] > 0)
+        dynamic_dirt = env._spawn_enabled
         dirt_mode = "DYNAMIC DIRT" if dynamic_dirt else "STATIC DIRT"
         mode_rect = pygame.Rect(margin + 94, 45, 140, 24)
         draw_pill(mode_rect, dirt_mode, colors["accent_soft"], colors["accent"])
@@ -471,45 +472,45 @@ class CleaningRobotRenderer:
         draw_shadow(grid_bg, radius=16, alpha=24)
         pygame.draw.rect(surface, colors["board"], grid_bg, border_radius=16)
         pygame.draw.rect(surface, colors["panel_line"], grid_bg, width=1, border_radius=16)
-        for col in range(1, env.grid_cols + 1):
+        for col in range(1, env.cols + 1):
             label_rect = pygame.Rect(cell_rect((1, col)).left, grid_top - axis_gutter, cell_size, axis_gutter)
             draw_centered_text(str(col), label_rect, colors["muted"], self._mono_font)
-        for row in range(1, env.grid_rows + 1):
+        for row in range(1, env.rows + 1):
             label_rect = pygame.Rect(grid_left - axis_gutter, cell_rect((row, 1)).top, axis_gutter, cell_size)
             draw_centered_text(str(row), label_rect, colors["muted"], self._mono_font)
-        for row in range(1, env.grid_rows + 1):
-            for col in range(1, env.grid_cols + 1):
+        for row in range(1, env.rows + 1):
+            for col in range(1, env.cols + 1):
                 rect = cell_rect((row, col))
                 draw_tile((row, col), rect)
-                if env._last_boom_pos == (row, col):
+                if env.depletion_position == (row, col):
                     draw_boom(rect.inflate(-12, -12), boom_phase)
 
-        if env._last_move_case == "bump" and env._last_collision_pos is not None:
-            collision_pos = env._last_collision_pos
-            if env._is_inside(collision_pos):
+        if env.collision_position is not None:
+            collision_pos = env.collision_position
+            if inside(collision_pos):
                 collision_rect = cell_rect(collision_pos).inflate(-10, -10)
             else:
-                current_rect = cell_rect(state.robot_pos).inflate(-10, -10)
+                current_rect = cell_rect(env.pos).inflate(-10, -10)
                 collision_rect = current_rect.copy()
                 target = collision_pos
                 if target[0] < 1:
                     collision_rect.centery = current_rect.top + 4
-                elif target[0] > env.grid_rows:
+                elif target[0] > env.rows:
                     collision_rect.centery = current_rect.bottom - 4
                 elif target[1] < 1:
                     collision_rect.centerx = current_rect.left + 4
-                elif target[1] > env.grid_cols:
+                elif target[1] > env.cols:
                     collision_rect.centerx = current_rect.right - 4
             draw_collision(collision_rect, collision_phase)
 
         if (
-            env._previous_robot_pos is not None
-            and env._previous_robot_pos != state.robot_pos
-            and not env._last_manual_reset
+            env.previous_position is not None
+            and env.previous_position != env.pos
+            and env.depletion_position is None
             and robot_progress < 0.999
         ):
-            start_rect = cell_rect(env._previous_robot_pos).inflate(-9, -9)
-            end_rect = cell_rect(state.robot_pos).inflate(-9, -9)
+            start_rect = cell_rect(env.previous_position).inflate(-9, -9)
+            end_rect = cell_rect(env.pos).inflate(-9, -9)
             start_center = start_rect.center
             end_center = end_rect.center
             moving_center = (
@@ -520,56 +521,57 @@ class CleaningRobotRenderer:
             pygame.draw.line(surface, colors["accent"], start_center, moving_center, width=3)
             draw_robot(end_rect, center_override=moving_center)
 
-        # The same offsets define the nine local status features, including self.
-        row, col = state.robot_pos
+        # Clip the outline to the grid. Out-of-bounds cells still appear as blocked.
+        row, col = env.pos
         visible = [(row + dr, col + dc) for dr, dc in env.LOCAL_OFFSETS
-                   if env._is_inside((row + dr, col + dc))]
+                   if inside((row + dr, col + dc))]
         view_rect = cell_rect(visible[0]).copy()
         for pos in visible[1:]:
             view_rect.union_ip(cell_rect(pos))
         draw_dashed_rect(view_rect.inflate(-4, -4), colors["observation"], dash=9, gap=5)
         footer_y = grid_top + grid_height + 22
         draw_dashed_rect(pygame.Rect(grid_left, footer_y, 30, 20), colors["observation"], 6, 4)
-        draw_text("Local observation (3 x 3)", (grid_left + 42, footer_y + 1), colors["observation"], self._font)
-        draw_text("Robot cell + 8 neighbors", (grid_left + 42, footer_y + 30), colors["muted"])
+        rows, cols = env.local_view_size
+        draw_text(f"Local observation ({rows} x {cols})", (grid_left + 42, footer_y + 1), colors["observation"], self._font)
+        draw_text(f"Robot cell + {rows * cols - 1} neighbors", (grid_left + 42, footer_y + 30), colors["muted"])
         draw_text("Outside-grid neighbors: blocked", (grid_left + 42, footer_y + 54), colors["muted"])
-        if continuous_dirt and env.dmax == 3:
+        if env.config.dmax == 3:
             draw_text("Faded dirt: less than level 1", (grid_left + 42, footer_y + 78), colors["muted"])
 
         panel = pygame.Rect(panel_left, grid_top, side_panel_width, height - grid_top - margin)
         pygame.draw.rect(surface, colors["panel"], panel, border_radius=6)
         pygame.draw.rect(surface, colors["panel_line"], panel, width=1, border_radius=6)
 
-        dirt_sum = sum(state.dirt)
-        total_dirt = f"{dirt_sum:.1f}" if continuous_dirt else str(int(dirt_sum))
-        cleanable_count = env.grid_rows * env.grid_cols - len(state.obstacles) - 1
-        max_dirt = env.dmax if continuous_dirt else 3
+        dirt_sum = sum(env.dirt.values())
+        total_dirt = f"{dirt_sum:.2f}"
+        cleanable_count = len(env.cleanable_cells)
+        max_dirt = env.config.dmax
         dirt_left = dirt_sum / (cleanable_count * max_dirt) if cleanable_count > 0 and max_dirt > 0 else 0
-        dirty_cells = sum(level > 0 for level in state.dirt)
-        shown_battery = state.battery
-        shown_step_count = env._step_count
-        if env._previous_battery is not None:
-            shown_battery = env._previous_battery + (state.battery - env._previous_battery) * ui_progress
-        if env._previous_step_count is not None:
-            shown_step_count = env._previous_step_count + (env._step_count - env._previous_step_count) * ui_progress
-        battery_ratio = shown_battery / max(env.battery_capacity, 1)
+        dirty_cells = sum(level > 0 for level in env.dirt.values())
+        shown_battery = env.battery
+        shown_step_count = env.steps
+        if env.previous_battery is not None:
+            shown_battery = env.previous_battery + (env.battery - env.previous_battery) * ui_progress
+        if env.previous_position is not None:
+            shown_step_count = env.steps - 1 + ui_progress
+        battery_ratio = shown_battery / env.capacity
         battery_color = colors["battery"] if battery_ratio > 0.25 else colors["danger"]
-        reward_color = colors["battery"] if env._last_reward >= 0 else colors["danger"]
-        action_label = env.ACTION_LABELS.get(env._last_action_name, "Reset")
+        reward_color = colors["battery"] if env.last_reward >= 0 else colors["danger"]
+        action_label = env.ACTION_LABELS.get(env.last_action, "Reset")
 
         y = panel.top + 18
         draw_section_label("Run Status", y)
-        is_bump = env._last_move_case == "bump"
-        mode_label = ("RESET" if env._last_manual_reset else "BUMP" if is_bump
-                      else "HORIZON" if env._step_count >= env._max_steps
-                      else "ACTIVE" if env._last_action_name else "READY")
-        mode_fill = (254, 242, 242) if env._last_manual_reset or is_bump else (236, 253, 245)
-        mode_color = colors["danger"] if env._last_manual_reset or is_bump else colors["battery"]
-        draw_pill(pygame.Rect(panel.right - 100, y - 1, 80, 22), mode_label, mode_fill, mode_color)
+        is_bump = env.collision_position is not None
+        mode_label = ("RELOCATE" if env.depletion_position is not None else "BUMP" if is_bump
+                      else "HORIZON" if env.steps >= env.max_steps
+                      else "ACTIVE" if env.last_action else "READY")
+        mode_fill = (254, 242, 242) if env.depletion_position is not None or is_bump else (236, 253, 245)
+        mode_color = colors["danger"] if env.depletion_position is not None or is_bump else colors["battery"]
+        draw_pill(pygame.Rect(panel.right - 120, y - 1, 100, 22), mode_label, mode_fill, mode_color)
         y += 44
 
-        draw_text("Battery", (panel.left + 18, y), colors["muted"])
-        draw_text(f"{int(round(shown_battery))}/{env.battery_capacity}", (panel.right - 88, y), battery_color, self._mono_font)
+        draw_text("Battery level", (panel.left + 18, y), colors["muted"])
+        draw_text(f"{shown_battery:.1f}/{env.capacity:g}", (panel.right - 125, y), battery_color, self._mono_font)
         battery_rect = pygame.Rect(panel.left + 18, y + 23, side_panel_width - 36, 12)
         pygame.draw.rect(surface, (226, 232, 240), battery_rect, border_radius=4)
         fill_rect = battery_rect.copy()
@@ -584,22 +586,22 @@ class CleaningRobotRenderer:
         draw_card(
             pygame.Rect(panel.left + 40 + card_width, y, card_width, 56),
             "Position (row, col)",
-            f"{state.robot_pos[0]}, {state.robot_pos[1]}",
+            f"{env.pos[0]}, {env.pos[1]}",
         )
         y += 66
         draw_card(pygame.Rect(panel.left + 18, y, card_width, 56), "Dirty cells", str(dirty_cells), colors["warning"])
         draw_card(pygame.Rect(panel.left + 40 + card_width, y, card_width, 56), "Total dirt level", str(total_dirt), colors["warning"])
         y += 66
         draw_card(pygame.Rect(panel.left + 18, y, card_width, 56), "Dirt left", f"{dirt_left:.1%}", colors["warning"])
-        depletions = env._depletion_count
+        depletions = env.depletions
         depletion_color = colors["danger"] if depletions else colors["battery"]
         draw_card(pygame.Rect(panel.left + 40 + card_width, y, card_width, 56), "Battery ran out", f"{depletions}×", depletion_color)
         y += 66
-        draw_card(pygame.Rect(panel.left + 18, y, card_width, 56), "Last Reward", f"{env._last_reward:.1f}", reward_color)
+        draw_card(pygame.Rect(panel.left + 18, y, card_width, 56), "Last Reward", f"{env.last_reward:.1f}", reward_color)
         draw_card(
             pygame.Rect(panel.left + 40 + card_width, y, card_width, 56),
             "Step",
-            f"{int(round(shown_step_count))}/{env._max_steps}",
+            f"{int(round(shown_step_count))}/{env.max_steps}",
             colors["text"],
         )
         y += 66
@@ -607,7 +609,7 @@ class CleaningRobotRenderer:
         draw_card(
             pygame.Rect(panel.left + 18, y, side_panel_width - 36, 56),
             "Episode Return",
-            f"{env._episode_return:.1f}",
+            f"{env.episode_return:.1f}",
             colors["accent"],
         )
         y += 66
@@ -634,7 +636,7 @@ class CleaningRobotRenderer:
         key_width = side_panel_width - 36
         draw_text("Dirt intensity", (key_left, dirt_key_y), colors["text"], self._font)
         draw_text("Darker colour + more dots = higher level", (key_left, dirt_key_y + 23), colors["muted"], max_width=key_width)
-        dirt_labels = [("Clean", "")] + [("Dirt level", f"{max_dirt * level / 3:g}") for level in (1, 2, 3)]
+        dirt_labels = [("Clean", "")] + [("Dirt level", f"{max_dirt * level / 3:.3g}") for level in (1, 2, 3)]
         # Inset the heatmap so endpoint labels can be centred on their tick.
         dirt_scale_rect = pygame.Rect(key_left + 32, dirt_key_y + 45, key_width - 64, 28)
         draw_dirt_scale(dirt_scale_rect)
@@ -654,7 +656,7 @@ class CleaningRobotRenderer:
         status_y = panel.bottom - 76
         draw_text("Controller", (panel.left + 18, status_y), colors["muted"])
         draw_text(env.render_source, (panel.left + 18, status_y + 22), colors["text"], self._font, max_width=side_panel_width - 36)
-        status = "Low battery" if battery_ratio <= 0.25 else "At charging dock" if state.robot_pos == env.dock_pos else "Away from dock"
+        status = "Low battery" if battery_ratio <= 0.25 else "At charging dock" if env.pos in env.docks else "Away from dock"
         draw_text(status, (panel.left + 18, status_y + 46), battery_color)
 
         if show_home:
@@ -710,7 +712,7 @@ class CleaningRobotRenderer:
 
         if env.render_mode == "human":
             pygame = self._load_pygame()
-            show_home = env._step_count == 0 and env._last_action_name is None
+            show_home = env.steps == 0 and env.last_action is None
             final_frame = self._render_frame(
                 env,
                 robot_progress=1.0,
@@ -735,17 +737,17 @@ class CleaningRobotRenderer:
                 self._clock = pygame.time.Clock()
 
             animate_move = (
-                env._previous_robot_pos is not None
-                and env._current_state is not None
-                and env._previous_robot_pos != env._current_state.robot_pos
-                and not env._last_manual_reset
+                env.previous_position is not None
+                and env.pos is not None
+                and env.previous_position != env.pos
+                and env.depletion_position is None
             )
-            animate_ui = env._previous_battery is not None or env._previous_step_count is not None
+            animate_ui = env.previous_battery is not None or env.previous_position is not None
             if show_home:
                 progress_values = tuple(i / 36 for i in range(1, 37))
-            elif env._last_manual_reset:
+            elif env.depletion_position is not None:
                 progress_values = tuple(i / 18 for i in range(1, 19))
-            elif env._last_move_case == "bump":
+            elif env.collision_position is not None:
                 progress_values = tuple(i / 14 for i in range(1, 15))
             elif animate_move or animate_ui:
                 progress_values = (0.18, 0.36, 0.58, 0.78, 1.0)
@@ -781,7 +783,7 @@ class CleaningRobotRenderer:
                     surface = pygame.transform.smoothscale(surface, self._window_size)
                 self._window.blit(surface, (0, 0))
                 pygame.display.flip()
-                self._clock.tick(30 if show_home or env._last_manual_reset or env._last_move_case == "bump" else max(24, env.metadata["render_fps"]))
+                self._clock.tick(30 if show_home or env.depletion_position is not None or env.collision_position is not None else max(24, env.metadata["render_fps"]))
             return None
         if env.render_mode == "rgb_array":
             return self._render_frame(env)

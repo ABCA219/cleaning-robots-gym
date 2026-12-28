@@ -11,18 +11,18 @@ from cleaning_robots_gym.utils.config import load_viewer_config
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, help="JSON file exported by the desktop viewer")
+    parser.add_argument("--config", type=Path, help="Training config, viewer export or benchmark manifest (JSON or YAML)")
     parser.add_argument("--seed", type=int, help="Override the seed saved by the viewer")
     args = parser.parse_args(argv)
 
     config = {
-        "grid_rows": 4,
-        "grid_cols": 6,
-        "dock_position": (1, 2),
-        "obstacle": {"mode": "fixed", "positions": [(2, 3), (3, 4)]},
-        "p_move": 0.95,
+        "scenario": "dynamic",
+        "grid_size": (4, 6),
+        "docks": [(1, 2)],
+        "obstacles": [(2, 3), (3, 4)],
+        "movement_success_probability": 0.95,
         "initial_battery": 100,
-        "dirt_dynamics": {"rho0": 0.04, "rho1": 0.02, "rho2": 0.01},
+        "dirt_event_probability": 0.02,
         "max_steps": 300,
     }
     seed = 42
@@ -36,8 +36,8 @@ def main(argv=None) -> None:
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         parser.error("Seed must be a nonnegative integer.")
 
-    horizon = config.get("max_steps", 500)
-    with gym.make(ENV_ID, config=config, max_episode_steps=horizon) as env:
+    with gym.make(ENV_ID, config=config) as env:
+        horizon = env.unwrapped.max_steps
         obs, _ = env.reset(seed=seed)
         env.action_space.seed(seed)
         total_reward = 0.0

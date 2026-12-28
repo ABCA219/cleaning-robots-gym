@@ -16,21 +16,17 @@ import cleaning_robots_gym
 
 def check_custom_layouts() -> None:
     config = {
-        "grid_rows": 2,
-        "grid_cols": 2,
-        "dock_position": (1, 1),
-        "obstacle": {"positions": [(2, 2)]},
-        "dock": {"mode": "random", "positions": [(2, 2), (1, 2)]},
-        "initial_dirt_levels": [],
-        "dirt_dynamics": {"rho0": 1.0, "rho1": 1.0, "rho2": 1.0},
-        "initial_battery": 100,
-        "max_steps": 3,
+        "scenario": "dynamic", "grid_size": (2, 2),
+        "obstacles": [(2, 2)], "docks": [(1, 2)],
+        "initial_dirt_levels": [], "dirt_event_probability": 1.,
+        "spawn_min": 1., "spawn_max": 1., "dirt_weights": (1., 1., 1., 1.),
+        "initial_battery": 100, "max_steps": 3,
     }
-    with gym.make(cleaning_robots_gym.ENV_ID, config=config, max_episode_steps=3) as env:
-        config["obstacle"]["positions"].clear()
+    with gym.make(cleaning_robots_gym.ENV_ID, config=config) as env:
+        config["obstacles"].clear()
         obs, _ = env.reset(seed=42)
         assert env.observation_space.contains(obs)
-        assert env.unwrapped.dock_pos == (1, 2)
+        assert env.unwrapped.dock == (1, 2)
         for step in range(1, 4):
             obs, _, terminated, truncated, info = env.step(6)
             assert env.observation_space.contains(obs)
@@ -39,20 +35,17 @@ def check_custom_layouts() -> None:
             assert not terminated and truncated == (step == 3)
 
     random_config = {
-        "grid_rows": 4,
-        "grid_cols": 5,
-        "dock": {"mode": "random"},
-        "obstacle": {"mode": "random", "count": 7},
-        "dirt_dynamic": False,
-        "initial_dirt_levels": [],
+        "grid_size": (4, 5), "docks": 1, "obstacles": 7,
+        "obstacle_placement": "uniform", "resample_docks": True, "resample_obstacles": True,
+        "dirt_event_probability": 0, "initial_dirt_range": (0, 0),
     }
     with cleaning_robots_gym.CleaningRobotEnv(config=random_config) as env:
         obs, _ = env.reset(seed=21)
-        dock, obstacles = env.dock_pos, env.obstacles
+        dock, obstacles = env.dock, env.obstacles
         assert dock not in obstacles and len(obstacles) == 7
         repeated, _ = env.reset(seed=21)
         np.testing.assert_array_equal(obs, repeated)
-        assert (env.dock_pos, env.obstacles) == (dock, obstacles)
+        assert (env.dock, env.obstacles) == (dock, obstacles)
         assert env.step(6)[4]["total_dirt"] == 0
 
 
@@ -97,6 +90,68 @@ def check_benchmark_installation() -> None:
             raise AssertionError("Expected an invalid dirt-event probability to be rejected")
 
 
+def check_model_configuration() -> None:
+    config = {
+        "local_view_size": (5, 3),
+        "docks": [(1, 1), (4, 7)],
+        "obstacles": [(2, 6)],
+        "start_position": (3, 7),
+        "dock_levels": "exact",
+        "capacity": 40,
+        "initial_battery": 20,
+        "clean_energy": 2,
+        "discharge_rise": 0,
+        "consumption_noise": 0,
+        "dmax": 2.5,
+        "initial_dirt_levels": [(3, 7, 1.5)],
+        "clean_power": 0.25,
+        "dirt_event_probability": 0,
+    }
+    with gym.make(cleaning_robots_gym.ENV_ID, scenario="dynamic", grid_size=(4, 7), config=config) as env:
+        obs, _ = env.reset(seed=42)
+        assert obs.shape == (20,) and env.observation_space.contains(obs)
+        assert obs[2] == 0
+        window = obs[3:-2].reshape(5, 3)
+        assert window[1, 0] == -1  # obstacle
+        assert np.all(window[:, 2] == -1) and np.all(window[-1] == -1)
+        np.testing.assert_allclose(window[3, 1], 2 / 4.5 - 1)
+        np.testing.assert_allclose(obs[-2:], [0, -1 / 3])
+        obs, reward, _, _, info = env.step(4)
+        assert info["dirt_removed"] == 0.25 and info["total_dirt"] == 1.25
+        np.testing.assert_allclose(obs[2], -0.1)
+        np.testing.assert_allclose(obs[3:-2].reshape(5, 3)[2, 1], 2 * 3.25 / 4.5 - 1)
+        np.testing.assert_allclose(reward, 15 * 0.25 / 2.5 - 0.1 - 20 * np.sqrt(1.25 / (25 * 2.5)))
+
+    with gym.make(cleaning_robots_gym.ENV_ID, config={"local_view_size": (2, 4)}) as env:
+        obs, _ = env.reset(seed=42)
+        assert obs.shape == (13,) and env.observation_space.contains(obs)
+
+    config = {
+        "scenario": "dynamic",
+        "grid_size": (2, 3),
+        "obstacles": [],
+        "capacity": 20,
+        "initial_battery": 18,
+        "charge_gain": 2,
+        "charge_taper_start": 0.8,
+        "charge_taper_floor": 0.5,
+        "initial_dirt_levels": [(1, 2, 0.5), (1, 3, 1), (2, 1, 2)],
+        "dmax": 3,
+        "dirt_thresholds": (0.3, 0.6),
+        "dirt_weights": (1, 0.5, 0.25, 0),
+        "dirt_event_probability": 1,
+        "spawn_min": 0.4,
+        "spawn_max": 0.4,
+    }
+    with gym.make(cleaning_robots_gym.ENV_ID, config=config) as env:
+        env.reset(seed=42)
+        _, _, _, _, info = env.step(5)
+        np.testing.assert_allclose(env.unwrapped.battery, 19.5)
+        np.testing.assert_allclose(env.unwrapped.dirt.data, [0.7, 1.1, 2, 0.4, 0.4])
+        np.testing.assert_allclose(info["exogenous_added"], 1.1)
+        assert config["grid_size"] == (2, 3)
+
+
 def check_installation(video: bool = False) -> None:
     env = cleaning_robots_gym.CleaningRobotEnv()
     try:
@@ -124,34 +179,43 @@ def check_installation(video: bool = False) -> None:
         first.close()
         second.close()
 
-    # Battery depletion relocates within the continuing task; it does not reset it.
-    env = gym.make(cleaning_robots_gym.ENV_ID)
-    try:
+    with gym.make(cleaning_robots_gym.ENV_ID, config={"initial_battery": 0, "start_position": (1, 2)}) as env:
         env.reset(seed=12345)
         base = env.unwrapped
-        initial = base._current_state
-        away = next(cell for cell in base.traversable_cells if cell != base.dock_pos)
-        base._current_state = base._make_state(away, 1, initial.dirt, initial.obstacles)
         _, _, terminated, truncated, info = env.step(6)
         assert info["battery_depleted"] and info["manual_reset"]
-        assert base._depletion_count == 1
-        assert info["at_dock"] and info["battery"] == 0
-        assert not terminated and not truncated and base._step_count == 1
+        assert base.depletions == 1
+        assert info["at_dock"] and info["battery"] == 5
+        assert not terminated and not truncated and base.steps == 1
 
         env.reset(seed=12345)
-        assert base._depletion_count == 0
+        assert base.depletions == 0
         for step in range(500):
             _, _, terminated, truncated, _ = env.step(6)
             assert not terminated
             assert truncated == (step == 499)
-    finally:
-        env.close()
 
     check_custom_layouts()
     check_benchmark_installation()
+    check_model_configuration()
 
     if video:
         from gymnasium.wrappers import RecordVideo
+
+        config = {"scenario": "dynamic", "grid_size": (8, 12), "local_view_size": (5, 3),
+                  "docks": [(1, 1), (8, 12)], "obstacles": [(3, 4)], "dmax": 2.5}
+        with gym.make(cleaning_robots_gym.ENV_ID, config=config) as training, gym.make(
+            cleaning_robots_gym.ENV_ID, config=config, render_mode="rgb_array"
+        ) as rendered:
+            np.testing.assert_array_equal(training.reset(seed=42)[0], rendered.reset(seed=42)[0])
+            for action in range(7):
+                frame = rendered.render()
+                assert frame.ndim == 3 and frame.shape[2] == 3
+                obs, *outcome = rendered.step(action)
+                expected, *reference = training.step(action)
+                np.testing.assert_array_equal(obs, expected)
+                assert outcome == reference
+                np.testing.assert_array_equal(rendered.unwrapped.dirt.data, training.unwrapped.dirt.data)
 
         with tempfile.TemporaryDirectory() as folder:
             env = gym.make(cleaning_robots_gym.ENV_ID, render_mode="rgb_array")

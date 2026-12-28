@@ -1,12 +1,11 @@
-"""Headless benchmark presets from the archived experiment simulator.
+"""Cleaning robot MDP shared by training, evaluation and desktop rendering.
 
 Cells use 1-based (row, column) coordinates. Row 1 is the northern edge.
 """
 from collections import deque
 from collections.abc import Mapping
-from copy import deepcopy
 from dataclasses import dataclass
-from numbers import Integral
+from numbers import Integral, Real
 import random
 
 import gymnasium as gym
@@ -14,6 +13,9 @@ from gymnasium import spaces
 import numpy as np
 
 from cleaning_robots_gym.envs.common import defaults
+from cleaning_robots_gym.envs.rendering import CleaningRobotRenderer
+from cleaning_robots_gym.utils.config import load_env_config, load_viewer_config, training_options
+from cleaning_robots_gym.utils.layouts import coordinate, grid_size as validate_size, local_window
 
 
 # Values used in the paper per grid size: Move energy of the deterministic task and the horizon.
@@ -27,7 +29,8 @@ PAPER_OBSTACLE_COUNTS = {14: 14, 20: 28, 25: 44, 40: 112, 50: 175}
 @dataclass
 class TaskConfig:
     # Map
-    grid_size: int = 14
+    grid_size: int | tuple[int, int] = 14
+    local_view_size: tuple[int, int] = (3, 3)
     obstacles: object = 'paper'        # 'paper', a number of random obstacles, or a list of (row, column)
     obstacle_placement: str = 'spread'  # for a number: 'spread' (never touching) or 'uniform' (anywhere)
     docks: object = ((1, 1),)          # a list of (row, column), or a number of random docks
@@ -35,18 +38,25 @@ class TaskConfig:
     resample_docks: bool = False       # True: new random dock cells in every episode
     layout_seed: int = 2026
     start_position: object = 'dock'    # 'dock' (the first one), 'random' (any free cell) or (row, column)
-    dock_levels: object = 3            # relative dock distance: 1 (sign only) ... grid_size-1, or 'exact'
+    dock_levels: object = 3            # relative dock distance: 1 (sign only) through exact offsets
     # Episode
     max_steps: int = 2000
     end_when_clean: bool = False       # True: the episode ends once no dirt is left
     # Dirt
     map_seed: int = 2026               # initial dirt map
     resample_dirt: bool = False        # True: a new initial dirt map in every episode
-    dmax: float = 3.                   # highest dirt level (a whole number)
-    initial_dirt_probs: tuple = (.45, .25, .20, .10)  # P(level 0), ..., P(level dmax)
+    dmax: float = 3.
+    initial_dirt_probs: tuple = (.45, .25, .20, .10)
+    initial_dirt_values: tuple | None = None
+    initial_dirt_range: tuple | None = None
+    initial_dirt_levels: list | None = None
     clean_power: float = 1.            # dirt levels removed by one Clean
     spawn_events_per_step: float = .18  # expected new-dirt events per step over the whole grid
+    dirt_event_probability: float | None = None
     spawn_max: float = 1.
+    spawn_min: float = 0.
+    dirt_thresholds: tuple = (.4, .8)
+    near_clean_fraction: float = .05
     dirt_weights: tuple = (1., .6, .3, 0.)  # size of a new-dirt event on a clean / low / medium / high cell
     dirt_hotspots: tuple = ()          # (row1, col1, row2, col2, factor): new dirt is factor times as likely there
     # Motion
@@ -79,6 +89,17 @@ class TaskConfig:
     remaining_exponent: float = .5
 
 
+def grid_shape(size):
+    if isinstance(size, Integral) and not isinstance(size, bool):
+        size = (size, size)
+    if not isinstance(size, (tuple, list)) or len(size) != 2:
+        raise ValueError("grid_size must be an integer or a (rows, columns) pair")
+    rows, cols = validate_size(*size)
+    if min(rows, cols) < 2:
+        raise ValueError("Each grid dimension must be at least 2")
+    return rows, cols
+
+
 def make_task(grid_size, energy_divisor=1.116, **overrides):
     """TaskConfig values for one grid size: the paper values, with any field overridden (None keeps the default).
 
@@ -87,30 +108,52 @@ def make_task(grid_size, energy_divisor=1.116, **overrides):
     energy_divisor compensates the extra consumption of the noisy, state-of-charge dependent battery
     (use 1 for the deterministic task).
     """
+    rows, cols = grid_shape(grid_size)
+    grid_size = rows if rows == cols else (rows, cols)
     task = {key: value for key, value in overrides.items() if value is not None}
+    if not np.isfinite(energy_divisor) or energy_divisor <= 0:
+        raise ValueError("energy_divisor must be finite and positive")
+    capacity = task.get("capacity", 100.)
+    if not np.isfinite(capacity) or capacity <= 0:
+        raise ValueError("capacity must be finite and positive")
+    task.setdefault("initial_battery", (0., capacity))
+    task.setdefault("relocation_battery", min(5., capacity))
+    if isinstance(task["initial_battery"], Real):
+        level = task["initial_battery"]
+        task["initial_battery"] = (level, level)
+    if "dirt_event_probability" in task and "spawn_events_per_step" in task:
+        raise ValueError("Choose either dirt_event_probability or spawn_events_per_step")
+    if "initial_dirt_probs" in task and ("initial_dirt_range" in task or "initial_dirt_levels" in task):
+        raise ValueError("initial_dirt_probs requires categorical initial dirt")
+    if "initial_dirt_values" in task and "initial_dirt_probs" not in task:
+        count = len(task["initial_dirt_values"])
+        if not count:
+            raise ValueError("initial_dirt_values cannot be empty")
+        task["initial_dirt_probs"] = (1. / count,) * count
     obstacles = task.get('obstacles', 'paper')
     docks = task.get('docks', ((1, 1),))
-    dock_count = docks if isinstance(docks, int) else len(docks)
+    dock_count = docks if isinstance(docks, Integral) else len(docks)
     if grid_size in PAPER_SIZES:
         move, horizon = PAPER_SIZES[grid_size]
     else:
-        count = (round(.07 * grid_size ** 2) if obstacles == 'paper'
-                 else obstacles if isinstance(obstacles, int) else len(obstacles))
-        free = max(1, grid_size ** 2 - count - dock_count)
+        count = (round(.07 * rows * cols) if obstacles == 'paper'
+                 else obstacles if isinstance(obstacles, Integral) else len(obstacles))
+        free = max(1, rows * cols - count - dock_count)
         move, horizon = round(45.25 / free, 8), max(100, int(round(11 * free, -2)))
     energies = dict(move_energy=move, clean_energy=2 * move, stay_energy=round(.1 * move, 8))
     for name, value in energies.items():
         task.setdefault(name, round(value / energy_divisor, 8))
     task.setdefault('max_steps', horizon)
-    task.setdefault('dock_levels', min(3, max(1, grid_size - 1)))
+    task.setdefault('dock_levels', min(3, max(rows, cols) - 1))
     task['grid_size'] = grid_size
     return task
 
 
 def connected(grid, obstacles):
     """True if every free cell can be reached from every other one with N/S/E/W moves."""
-    free = grid * grid - len(obstacles)
-    start = next(((r, c) for r in range(1, grid + 1) for c in range(1, grid + 1) if (r, c) not in obstacles), None)
+    rows, cols = grid_shape(grid)
+    free = rows * cols - len(obstacles)
+    start = next(((r, c) for r in range(1, rows + 1) for c in range(1, cols + 1) if (r, c) not in obstacles), None)
     if start is None:
         return False
     seen, queue = {start}, deque([start])
@@ -118,7 +161,7 @@ def connected(grid, obstacles):
         row, column = queue.popleft()
         for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             cell = (row + dr, column + dc)
-            if 1 <= cell[0] <= grid and 1 <= cell[1] <= grid and cell not in obstacles and cell not in seen:
+            if 1 <= cell[0] <= rows and 1 <= cell[1] <= cols and cell not in obstacles and cell not in seen:
                 seen.add(cell)
                 queue.append(cell)
     return len(seen) == free
@@ -126,7 +169,8 @@ def connected(grid, obstacles):
 
 def spread_obstacles(grid, count, rng, docks, candidates=40):
     """Single obstacles that never touch (not even diagonally), spread over the grid, away from the docks."""
-    cells = [(r, c) for r in range(1, grid + 1) for c in range(1, grid + 1)
+    rows, cols = grid_shape(grid)
+    cells = [(r, c) for r in range(1, rows + 1) for c in range(1, cols + 1)
              if all(max(abs(r - a), abs(c - b)) > 1 for a, b in docks)]
     chosen, taken = [], set()
 
@@ -137,7 +181,7 @@ def spread_obstacles(grid, count, rng, docks, candidates=40):
         pool = [cell for cell in rng.sample(cells, min(candidates, len(cells))) if free(cell)]
         if not pool:
             if not any(free(cell) for cell in cells):
-                raise ValueError(f'{count} non-touching obstacles do not fit on a {grid}x{grid} grid; '
+                raise ValueError(f'{count} non-touching obstacles do not fit on a {rows}x{cols} grid; '
                                  "use fewer or obstacle_placement='uniform'")
             continue
         cell = pool[0] if not chosen else max(pool, key=lambda q: min(
@@ -149,7 +193,8 @@ def spread_obstacles(grid, count, rng, docks, candidates=40):
 
 def uniform_obstacles(grid, count, rng, docks):
     """Obstacles on any cell except the docks, keeping every free cell reachable."""
-    cells = [(r, c) for r in range(1, grid + 1) for c in range(1, grid + 1) if (r, c) not in docks]
+    rows, cols = grid_shape(grid)
+    cells = [(r, c) for r in range(1, rows + 1) for c in range(1, cols + 1) if (r, c) not in docks]
     if count <= len(cells):
         for _ in range(100):
             chosen = set(rng.sample(cells, count))
@@ -166,7 +211,7 @@ def uniform_obstacles(grid, count, rng, docks):
                     added = True
         if len(chosen) == count:
             return chosen
-    raise ValueError(f'{count} obstacles cannot be placed on a {grid}x{grid} grid with all free cells reachable')
+    raise ValueError(f'{count} obstacles cannot be placed on a {rows}x{cols} grid with all free cells reachable')
 
 
 class ArrayDirt:
@@ -194,26 +239,42 @@ class ArrayDirt:
 class CleaningRobotsBenchmarkEnv(gym.Env):
     """Gymnasium environment using the archived benchmark's action and observation encoding."""
 
-    metadata = {"render_modes": []}
+    metadata = {"render_modes": ["human", "rgb_array", "ansi"], "render_fps": 8}
     ACTIONS = defaults.ACTIONS
-    LOCAL_OFFSETS = ((0, 0), (-1, 0), (0, 1), (1, 0), (0, -1), (-1, -1), (-1, 1), (1, 1), (1, -1))
+    ACTION_LABELS = defaults.ACTION_LABELS
+    LOCAL_OFFSETS = defaults.LOCAL_OFFSETS
     DELTAS = ((-1, 0), (1, 0), (0, 1), (0, -1))
 
-    def __init__(self, *, scenario="static", grid_size=7, config=None, render_mode=None):
+    def __init__(self, *, scenario=None, grid_size=None, config=None, render_mode=None,
+                 config_path=None, config_name=None):
         super().__init__()
-        if render_mode is not None:
-            raise ValueError("The benchmark environment only supports render_mode=None")
+        if render_mode is not None and render_mode not in self.metadata["render_modes"]:
+            raise ValueError(f"Unsupported render mode: {render_mode}")
         self.render_mode = render_mode
-        if scenario not in ("static", "dynamic"):
-            raise ValueError("scenario must be 'static' or 'dynamic'")
-        if not isinstance(grid_size, Integral) or isinstance(grid_size, bool) or grid_size < 2:
-            raise ValueError("grid_size must be an integer of at least 2")
-        grid_size = int(grid_size)
+        self._renderer = None
+        self.render_source = "External controller"
+        self.render_layout = "Custom layout"
+        if config_path is not None or config_name is not None:
+            if config_path is not None:
+                base, _ = load_viewer_config(config_path)
+            else:
+                base = load_env_config(config_name)
+            config = {**base, **(config or {})}
         if config is not None and not isinstance(config, Mapping):
             raise TypeError("config must be a mapping of task overrides")
-        overrides = deepcopy(dict(config or {}))
-        if "grid_size" in overrides:
-            raise ValueError("Pass grid_size to gym.make() alongside config")
+        overrides = training_options(config or {}, scenario)
+        if ("scenario" in overrides and scenario is not None) or ("grid_size" in overrides and grid_size is not None):
+            raise ValueError("Specify scenario and grid_size only once, in config or as constructor arguments")
+        scenario = overrides.pop("scenario", scenario)
+        grid_size = overrides.pop("grid_size", grid_size)
+        if scenario is None:
+            scenario = "static" if grid_size is not None else "dynamic"
+        if scenario not in ("static", "dynamic"):
+            raise ValueError("scenario must be 'static' or 'dynamic'")
+        self.scenario = scenario
+        self.task_options = {"scenario": scenario, "grid_size": 7 if grid_size is None else grid_size, **overrides}
+        if not overrides:
+            self.render_layout = f"{scenario.capitalize()} preset"
 
         settings = {}
         if scenario == "static":
@@ -223,69 +284,134 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
                 consumption_noise=0.,
                 discharge_rise=0.,
                 charge_taper_floor=1.,
-                spawn_events_per_step=0.,
                 relocation_cost=300.,
             )
+            if overrides.get("dirt_event_probability") is None:
+                settings["spawn_events_per_step"] = 0.
         settings.update(overrides)
-        self.config = TaskConfig(**make_task(grid_size, **settings))
+        try:
+            self.config = TaskConfig(**make_task(self.task_options["grid_size"], **settings))
+        except TypeError as exc:
+            raise ValueError(f"Invalid MDP configuration: {exc}") from exc
         c = self.config
+        self.rows, self.cols = grid_shape(c.grid_size)
+        self.local_view_size, self.LOCAL_OFFSETS = local_window(c.local_view_size)
         self._validate(c)
-        self.rows = self.cols = c.grid_size
         self.max_steps = c.max_steps
         self.capacity = c.capacity
-        self.dock_levels = c.grid_size - 1 if c.dock_levels == 'exact' else min(int(c.dock_levels), c.grid_size - 1)
+        self._axis_lengths = np.array([self.cols - 1, self.rows - 1])
+        self.dock_levels = max(self.rows, self.cols) - 1 if c.dock_levels == 'exact' else int(c.dock_levels)
+        self._dock_scale = self._axis_lengths if c.dock_levels == 'exact' else self.dock_levels
         self.cells = [(r, col) for r in range(1, self.rows + 1) for col in range(1, self.cols + 1)]
         self.obstacles, self.docks = None, None
-        self._build_layout(c.layout_seed * 1000 + c.grid_size, new_obstacles=True, new_docks=True)
+        layout_id = self.rows if self.rows == self.cols else self.rows * 1000 + self.cols
+        self._build_layout(c.layout_seed * 1000 + layout_id, new_obstacles=True, new_docks=True)
         self.action_space = spaces.Discrete(7)
-        self.observation_space = spaces.Box(-1, 1, (14,), dtype=np.float32)
+        self.observation_space = spaces.Box(-1, 1, (5 + len(self.LOCAL_OFFSETS),), dtype=np.float32)
+        self.pos = None
 
-    @staticmethod
-    def _validate(c):
+    def _validate(self, c):
         if not isinstance(c.max_steps, Integral) or isinstance(c.max_steps, bool) or c.max_steps < 1:
             raise ValueError('max_steps must be a positive integer')
         if not np.isfinite(c.capacity) or c.capacity <= 0:
             raise ValueError('capacity must be finite and positive')
-        if c.dmax < 1 or c.dmax != int(c.dmax):
-            raise ValueError('dmax must be a whole number of at least 1')
-        if c.clean_power <= 0:
+        if not np.isfinite(c.dmax) or c.dmax <= 0:
+            raise ValueError('dmax must be finite and positive')
+        if not np.isfinite(c.clean_power) or c.clean_power <= 0:
             raise ValueError('clean_power must be positive')
+        if not 0 <= c.near_clean_fraction <= 1:
+            raise ValueError("near_clean_fraction must be in [0, 1]")
         if c.start_position not in ('dock', 'random') and not (
                 isinstance(c.start_position, (tuple, list)) and len(c.start_position) == 2):
             raise ValueError("start_position must be 'dock', 'random' or (row, column)")
         for spot in c.dirt_hotspots:
-            if (len(spot) != 5 or not (1 <= spot[0] <= spot[2] <= c.grid_size)
-                    or not (1 <= spot[1] <= spot[3] <= c.grid_size) or spot[4] < 0):
+            if (len(spot) != 5 or not (1 <= spot[0] <= spot[2] <= self.rows)
+                    or not (1 <= spot[1] <= spot[3] <= self.cols) or not 0 <= spot[4] < np.inf):
                 raise ValueError('A hotspot is (row1, col1, row2, col2, factor >= 0) inside the grid')
-        if c.dock_levels != 'exact' and not 1 <= c.dock_levels <= max(1, c.grid_size - 1):
-            raise ValueError("dock_levels must be 1 to grid_size-1, or 'exact'")
+            coordinate(spot[:2], self.rows, self.cols)
+            coordinate(spot[2:4], self.rows, self.cols)
+        if c.dock_levels != 'exact' and (isinstance(c.dock_levels, bool) or not isinstance(c.dock_levels, Integral)
+                                         or not 1 <= c.dock_levels < max(self.rows, self.cols)):
+            raise ValueError("dock_levels must be 1 to the longest axis minus 1, or 'exact'")
         if c.obstacle_placement not in ('spread', 'uniform'):
             raise ValueError("obstacle_placement must be 'spread' or 'uniform'")
-        if isinstance(c.obstacles, int) and c.obstacles < 0:
+        if isinstance(c.obstacles, bool) or isinstance(c.docks, bool):
+            raise ValueError("Obstacle and dock counts must be integers")
+        if isinstance(c.obstacles, Integral) and c.obstacles < 0:
             raise ValueError('The number of obstacles cannot be negative')
-        if ((c.resample_obstacles and not isinstance(c.obstacles, int)) or
-                (c.resample_docks and not isinstance(c.docks, int))):
+        if ((c.resample_obstacles and not isinstance(c.obstacles, Integral)) or
+                (c.resample_docks and not isinstance(c.docks, Integral))):
             raise ValueError('Resampling needs a number of random obstacles or docks, not a fixed list')
         if not 0 <= c.movement_success_probability <= 1:
             raise ValueError('movement_success_probability must be in [0, 1]')
-        if len(c.initial_battery) != 2 or not 0 <= c.initial_battery[0] <= c.initial_battery[1] <= c.capacity:
+        if not isinstance(c.initial_battery, (list, tuple)) or len(c.initial_battery) != 2 or not (
+            0 <= c.initial_battery[0] <= c.initial_battery[1] <= c.capacity
+        ):
             raise ValueError('initial_battery must be (low, high) within [0, capacity]')
-        if (len(c.initial_dirt_probs) != int(c.dmax) + 1 or min(c.initial_dirt_probs) < 0
-                or not np.isclose(sum(c.initial_dirt_probs), 1)):
-            raise ValueError('initial_dirt_probs must be dmax+1 probabilities that sum to one')
-        if len(c.dirt_weights) != 4 or min(c.dirt_weights) < 0:
+        self._validate_initial_dirt(c)
+        if len(c.dirt_thresholds) != 2 or not 0 < c.dirt_thresholds[0] < c.dirt_thresholds[1] <= 1:
+            raise ValueError("dirt_thresholds must satisfy 0 < low < high <= 1")
+        if np.shape(c.dirt_weights) != (4,) or not np.all(np.isfinite(c.dirt_weights)) or min(c.dirt_weights) < 0:
             raise ValueError('dirt_weights must be four nonnegative numbers')
-        if not (0 <= c.consumption_noise < 1 and c.discharge_rise >= 0 and 0 < c.charge_taper_start < 1
-                and 0 <= c.charge_taper_floor <= 1 and c.spawn_events_per_step >= 0 and c.spawn_max >= 0):
+        if not (0 <= c.consumption_noise < 1 and 0 <= c.discharge_rise < np.inf and 0 < c.charge_taper_start < 1
+                and 0 <= c.charge_taper_floor <= 1 and c.spawn_events_per_step >= 0
+                and 0 <= c.spawn_min <= c.spawn_max < np.inf):
             raise ValueError('Invalid battery or dirt dynamics')
-        if min(c.move_energy, c.clean_energy, c.stay_energy, c.charge_gain) < 0:
+        energies = (c.move_energy, c.clean_energy, c.stay_energy, c.charge_gain)
+        if not np.all(np.isfinite(energies)) or min(energies) < 0:
             raise ValueError('Energies must be nonnegative')
-        if not 0 <= c.relocation_battery <= c.capacity or c.remaining_exponent <= 0:
+        if not 0 <= c.relocation_battery <= c.capacity or not 0 < c.remaining_exponent < np.inf:
             raise ValueError('Invalid relocation_battery or remaining_exponent')
+        rewards = (c.move_cost, c.blocked_move_penalty, c.stay_cost, c.clean_cost, c.alpha_clean,
+                   c.waste_penalty, c.dock_clean_penalty, c.charge_cost, c.full_charge_penalty,
+                   c.away_charge_penalty, c.relocation_cost, c.alpha_global)
+        if not np.all(np.isfinite(rewards)) or min(rewards) < 0:
+            raise ValueError("Reward weights and costs must be finite and nonnegative")
+        if c.dirt_event_probability is not None and (not 0 <= c.dirt_event_probability <= 1 or c.dirt_hotspots):
+            raise ValueError("dirt_event_probability must be in [0, 1] and requires no hotspots")
+
+    def _validate_initial_dirt(self, c):
+        modes = (c.initial_dirt_levels, c.initial_dirt_range, c.initial_dirt_values)
+        if sum(mode is not None for mode in modes) > 1:
+            raise ValueError("Choose one of initial_dirt_levels, initial_dirt_range or initial_dirt_values")
+        if c.initial_dirt_levels is not None:
+            if c.resample_dirt or c.resample_docks or c.resample_obstacles:
+                raise ValueError("Fixed initial_dirt_levels require a fixed layout and dirt map")
+            self._fixed_dirt = {}
+            for entry in c.initial_dirt_levels:
+                if len(entry) != 3:
+                    raise ValueError("initial_dirt_levels expects (row, column, level) entries")
+                cell = coordinate(entry[:2], self.rows, self.cols)
+                if cell in self._fixed_dirt or not 0 <= entry[2] <= c.dmax:
+                    raise ValueError("Initial dirt cells must be unique with levels in [0, dmax]")
+                self._fixed_dirt[cell] = entry[2]
+            return
+        if c.initial_dirt_range is not None:
+            bounds = c.initial_dirt_range
+            if len(bounds) != 2 or not 0 <= bounds[0] <= bounds[1] <= c.dmax:
+                raise ValueError("initial_dirt_range must be (low, high) within [0, dmax]")
+            return
+        probs = np.asarray(c.initial_dirt_probs, dtype=float)
+        if probs.ndim != 1 or not np.all(np.isfinite(probs)) or np.any(probs < 0) or not np.isclose(probs.sum(), 1):
+            raise ValueError("initial_dirt_probs must be nonnegative and sum to one")
+        values = c.initial_dirt_values
+        if values is None:
+            if len(probs) == int(c.dmax) + 1 and c.dmax == int(c.dmax):
+                values = np.arange(len(probs))
+            elif len(probs) == 4:
+                values = np.linspace(0, c.dmax, 4)
+            else:
+                raise ValueError("Provide initial_dirt_values for custom probabilities")
+        self._dirt_values = np.asarray(values, dtype=float)
+        if self._dirt_values.shape != probs.shape or not np.all(
+            (self._dirt_values >= 0) & (self._dirt_values <= c.dmax)
+        ):
+            raise ValueError("Each probability needs a corresponding dirt value in [0, dmax]")
+        self._dirt_probs = probs / probs.sum()
 
     def _inside(self, cells, name):
-        cells = [tuple(int(v) for v in cell) for cell in cells]
-        if len(set(cells)) != len(cells) or any(not (1 <= r <= self.rows and 1 <= col <= self.cols) for r, col in cells):
+        cells = [coordinate(cell, self.rows, self.cols) for cell in cells]
+        if len(set(cells)) != len(cells):
             raise ValueError(f'{name} must be distinct cells inside the grid')
         return cells
 
@@ -295,15 +421,15 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
         n = c.grid_size
         fixed = None  # obstacles that are already decided
         if c.obstacles == 'paper':
-            count = PAPER_OBSTACLE_COUNTS.get(n, round(.07 * n * n))
+            count = PAPER_OBSTACLE_COUNTS.get(n, round(.07 * self.rows * self.cols))
             fixed = (set(PAPER_LAYOUT_7) if n == 7 else self.obstacles if self.obstacles is not None
-                     else spread_obstacles(n, count, random.Random(2026 * 1000 + n), [(1, 1)]))
-        elif not isinstance(c.obstacles, int):
+                     else spread_obstacles(n, count, random.Random(seed), [(1, 1)]))
+        elif not isinstance(c.obstacles, Integral):
             fixed = set(self._inside(c.obstacles, 'obstacles'))
         elif not new_obstacles:
             fixed = self.obstacles
 
-        if not isinstance(c.docks, int):
+        if not isinstance(c.docks, Integral):
             docks = self._inside(c.docks, 'docks')
         elif new_docks:
             pool = [p for p in self.cells if fixed is None or p not in fixed]
@@ -333,7 +459,11 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
         cleanable_cells = [cell for cell in self.cells if cell not in fixed and cell not in dock_set]
         if not cleanable_cells:
             raise ValueError('No cell left to clean')
-        spawn_probability = c.spawn_events_per_step / len(cleanable_cells)
+        if c.initial_dirt_levels is not None and not self._fixed_dirt.keys() <= set(cleanable_cells):
+            raise ValueError("initial_dirt_levels must refer to cleanable cells")
+        spawn_probability = c.dirt_event_probability
+        if spawn_probability is None:
+            spawn_probability = c.spawn_events_per_step / len(cleanable_cells)
         if c.dirt_hotspots:
             weight = np.ones(len(cleanable_cells))
             for row1, col1, row2, col2, factor in c.dirt_hotspots:
@@ -352,6 +482,7 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
         self.start = self.dock if start is None else start
         self.cleanable_cells = cleanable_cells
         self._spawn_probability = spawn_probability
+        self._spawn_enabled = bool(np.any(spawn_probability))
 
     def _valid(self, p):
         return 1 <= p[0] <= self.rows and 1 <= p[1] <= self.cols and p not in self.obstacles
@@ -366,7 +497,9 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
         # East and north offsets to the nearest dock, rounded up to dock_levels steps per direction.
         dock = self._nearest_dock()
         delta = np.array([dock[1] - self.pos[1], self.pos[0] - dock[0]], dtype=float)
-        return np.sign(delta) * np.ceil(self.dock_levels * np.abs(delta) / np.array([self.cols - 1, self.rows - 1]))
+        if self.config.dock_levels == "exact":
+            return delta
+        return np.sign(delta) * np.ceil(self.dock_levels * np.abs(delta) / self._axis_lengths)
 
     def _obs(self):
         c = self.config
@@ -378,13 +511,24 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
             p = (self.pos[0] + dr, self.pos[1] + dc)
             status = 0. if not self._valid(p) else 1. if p in self._dock_set else 2. + self.dirt[p]
             local.append(2 * status / (2 + c.dmax) - 1)
-        return np.array([row, col, battery, *local, *(self._relative_dock() / self.dock_levels)], dtype=np.float32)
+        return np.array([row, col, battery, *local, *(self._relative_dock() / self._dock_scale)], dtype=np.float32)
+
+    def _initial_dirt(self):
+        c = self.config
+        if c.initial_dirt_levels is not None:
+            return ArrayDirt({cell: self._fixed_dirt.get(cell, 0.) for cell in self.cleanable_cells})
+        seed = int(self.np_random.integers(2 ** 31)) if c.resample_dirt else c.map_seed
+        rng = np.random.default_rng(seed)
+        if c.initial_dirt_range is not None:
+            values = rng.uniform(*c.initial_dirt_range, size=len(self.cleanable_cells))
+        else:
+            values = rng.choice(self._dirt_values, size=len(self.cleanable_cells), p=self._dirt_probs)
+        return ArrayDirt(dict(zip(self.cleanable_cells, values)))
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         c = self.config
-        if ((c.resample_obstacles and isinstance(c.obstacles, int)) or
-                (c.resample_docks and isinstance(c.docks, int))):
+        if c.resample_obstacles or c.resample_docks:
             self._build_layout(int(self.np_random.integers(2 ** 31)), c.resample_obstacles, c.resample_docks)
         if c.start_position == 'random':
             free = [p for p in self.cells if p not in self.obstacles]
@@ -394,18 +538,32 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
         self.battery = (float(c.initial_battery[0]) if c.initial_battery[0] == c.initial_battery[1]
                         else float(self.np_random.uniform(*c.initial_battery)))
         self.reset_battery = self.battery
-        map_rng = np.random.default_rng(int(self.np_random.integers(2 ** 31)) if c.resample_dirt else c.map_seed)
-        self.dirt = ArrayDirt({p: int(map_rng.choice(int(c.dmax) + 1, p=c.initial_dirt_probs)) for p in self.cleanable_cells})
+        self.dirt = self._initial_dirt()
         self.initial_dirt = float(self.dirt.data.sum())
         self.steps = 0
         self.depletions = 0
+        self.episode_return = 0.
+        self.last_action = None
+        self.last_reward = 0.
+        self.previous_position = None
+        self.previous_battery = None
+        self.collision_position = None
+        self.depletion_position = None
+        if self.render_mode == "human":
+            self.render()
         return self._obs(), {'initial_dirt': self.initial_dirt, 'initial_battery': self.reset_battery}
 
     def step(self, action):
+        if self.pos is None:
+            raise gym.error.ResetNeeded("Call reset() before step().")
         if not self.action_space.contains(action):
             raise ValueError('Action must be an integer in 0..6')
         a = int(action)
         c = self.config
+        self.previous_position = self.pos
+        self.previous_battery = self.battery
+        self.collision_position = None
+        self.depletion_position = None
         factor = 1.
         if a != 5:  # consumption multiplier of this step, from the battery before the action
             factor = 1. + c.discharge_rise * (1. - self.battery / c.capacity)
@@ -418,6 +576,8 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
             dr, dc = self.DELTAS[a]
             target = (self.pos[0] + dr, self.pos[1] + dc)
             blocked = not self._valid(target)
+            if blocked:
+                self.collision_position = target
             if not blocked:
                 if c.movement_success_probability < 1:
                     slipped = self.np_random.random() >= c.movement_success_probability
@@ -453,19 +613,23 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
             self.battery = max(0., self.battery - factor * c.stay_energy)
         depleted = self.battery == 0 and a != 5  # any non-Charge action that ends at battery 0
         if depleted:
+            self.depletion_position = self.pos
             self.pos = self._nearest_dock()
             self.battery = float(c.relocation_battery)
             self.depletions += 1
             parts['relocation'] = -c.relocation_cost
         exogenous = 0.
         dirt = self.dirt.data
-        if c.spawn_events_per_step > 0:
+        if self._spawn_enabled:
             hit = np.flatnonzero(self.np_random.random(dirt.size) < self._spawn_probability)
             if hit.size:
                 old = dirt[hit]
-                weight = np.asarray(c.dirt_weights)[np.where(old == 0, 0, np.where(old < .4 * c.dmax, 1,
-                                                    np.where(old < .8 * c.dmax, 2, 3)))]
-                new = np.minimum(old + weight * self.np_random.random(hit.size) * c.spawn_max, c.dmax)
+                low, high = c.dirt_thresholds
+                categories = np.where(old == 0, 0, np.where(old < low * c.dmax, 1,
+                                                           np.where(old < high * c.dmax, 2, 3)))
+                weight = np.asarray(c.dirt_weights)[categories]
+                increment = self.np_random.random(hit.size) * (c.spawn_max - c.spawn_min)
+                new = np.minimum(old + weight * (increment + c.spawn_min), c.dmax)
                 exogenous = float((new - old).sum())
                 dirt[hit] = new
         after = float(self.dirt.data.sum())
@@ -474,10 +638,28 @@ class CleaningRobotsBenchmarkEnv(gym.Env):
         self.steps += 1
         terminated = bool(c.end_when_clean and after == 0)
         truncated = not terminated and self.steps >= self.max_steps
-        return self._obs(), float(sum(parts.values())), terminated, truncated, {
+        self.last_action = self.ACTIONS[a]
+        self.last_reward = float(sum(parts.values()))
+        self.episode_return += self.last_reward
+        if self.render_mode == "human":
+            self.render()
+        return self._obs(), self.last_reward, terminated, truncated, {
+            'battery': self.battery, 'at_dock': self.pos in self._dock_set, 'obstacles': sorted(self.obstacles),
             'action': self.ACTIONS[a], 'is_success': after == 0, 'total_dirt': after,
             'normalized_dirt': after / denominator, 'dirt_removed': removed, 'exogenous_added': exogenous,
             'reward_parts': parts, 'battery_depleted': depleted, 'manual_reset': depleted, 'blocked': blocked,
             'slipped': slipped,
             'clean_cell_fraction': int(np.count_nonzero(self.dirt.data == 0)) / len(self.cleanable_cells),
-            'near_clean_cell_fraction': int(np.count_nonzero(self.dirt.data <= .05 * c.dmax)) / len(self.cleanable_cells)}
+            'near_clean_cell_fraction': int(np.count_nonzero(self.dirt.data <= c.near_clean_fraction * c.dmax)) / len(self.cleanable_cells)}
+
+    def render(self):
+        if self.render_mode is None:
+            return None
+        if self._renderer is None:
+            self._renderer = CleaningRobotRenderer()
+        return self._renderer.render(self)
+
+    def close(self):
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None

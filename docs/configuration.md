@@ -1,87 +1,69 @@
 # Environment configuration
 
-Use the [desktop viewer guide](../README.md#try-the-desktop-viewer) to try
-a layout and save its settings as JSON. The **Dynamics** dialog edits the
-move success probability and dirt growth. The desktop viewer opens in
-**Continuous** mode with a gradual dirt colour scale. Choose **Discrete**
-for integer dirt levels. **Save config**
-stores the full setup and seed so you can reload it or pass it to the
-[rollout example](../examples/custom_layout.py) with `--config scenario.json`.
-For a quick comparison, hold the seed and action sequence fixed and change one
-setting at a time.
+Training, the desktop viewer and video recording use the same
+`CleaningRobots-v0` simulator. With the same configuration, reset seed
+and actions, they produce the same observations, battery levels, dirt
+maps and rewards. The [desktop viewer guide](../README.md#try-the-desktop-viewer)
+shows how to edit a layout and save a scenario.
 
-For `CleaningRobots-v0`, pass a configuration dictionary to `CleaningRobotEnv(config=config)` or
-`gym.make(ENV_ID, config=config)`. The
-[custom layout example](../examples/custom_layout.py) shows a complete rollout.
+## Use one configuration for training and viewing
 
-Coordinates are **1-based (row, column)**, measured from the top-left. The
-dock must be free, obstacles must be unique, and every free cell must be
-reachable from the dock. When changing the grid dimensions, provide an
-obstacle layout for the new dimensions.
+Save the dictionary passed to `gym.make` as JSON or YAML. Include
+`scenario` and `grid_size` in that dictionary. The viewer accepts the raw
+mapping, a viewer export containing `config` and `seed`, or a paper
+notebook's `manifest.json` containing `config` and `stage`. The notebook's
+fixed energy and cleaning bounds are converted to scalar values. A
+configuration with different bounds or incompatible reward rules raises
+an error. Earlier desktop exports with `grid_rows` and `dirt_dynamics`
+use a different model. Recreate those layouts with `grid_size`, `docks`
+and `obstacles`.
 
-| Setting | Configuration |
-| --- | --- |
-| Fixed map | `"obstacle": {"mode": "fixed", "positions": [(2, 3)]}` |
-| Empty map | `"obstacle": {"mode": "fixed", "positions": []}` |
-| Random connected map at reset | `"obstacle": {"mode": "random", "count": 4}` |
-| Sample from connected layouts | `"obstacle": {"mode": "sampled", "count": 1, "layouts": [[(2, 3)], [(3, 2)]]}` |
-| Random dock at reset | `"dock": {"mode": "random", "positions": [(1, 1), (1, 2)]}`. Omit `positions` to consider all cells. For fixed or sampled obstacle layouts, the base `dock_position` must also be free in each layout. |
-| Deterministic movement | `"p_move": 1.0` |
-| Discrete dirt accumulation | `dirt_dynamics.rho0`, `rho1`, and `rho2` are per-cell, per-step probabilities of increasing dirt by one unit from levels 0, 1, and 2. Level 3 is saturated. |
-| Disable dirt accumulation | `"dirt_dynamic": False` |
-| Continuous dirt | `"dirt_mode": "continuous"`. Use `dmax`, `dirt_increment_mean`, and `clean_amount` to set the cap, mean exponential increment before weighting, and amount cleaned per action. Set `initial_dirt_sampling="levels"` to draw from the four initial dirt levels using `initial_dirt_probs`, as in the desktop viewer. |
-| Battery and rewards | Set `battery_capacity`, `charge_amount`, or selected keys under `rewards`. |
+```bash
+cleaning-robots-viewer --config scenario.json --seed 2026
+cleaning-robots-viewer --config manifest.json --algorithm ppo --model last_model.zip --seed 2026
+```
 
-Use `load_env_config()` for a fresh copy of the defaults or
-`load_env_config(config_path="scenario.yaml")` to load a YAML mapping. Passing
-that mapping as `config` overlays the built-in defaults. The constructor also
-accepts `config_path` directly for an existing standalone YAML configuration.
-
-Call `reset(seed=...)` to reproduce a scenario and its stochastic transitions
-for a fixed action sequence. Set `env.action_space.seed(...)` separately when
-sampling actions. For a custom horizon with `gym.make`, pass the same value as
-both `config["max_steps"]` and `max_episode_steps` so Gymnasium's time limit
-agrees with the environment.
-
-The desktop and benchmark configurations assign indices 0 to 6 to North,
-South, East, West, Clean, Charge, and Stay, in that order. Checkpoints trained
-with an earlier action order require their original environment.
+The viewer uses the file's seed unless overridden. For a manifest it
+uses `training_seed` as a fallback. Pass the evaluation seed explicitly
+to reproduce a rollout. The viewer samples policy actions by default.
+Use `--policy-mode argmax` for deterministic predictions and
+`--policy-seed` to control sampling. DQN uses greedy actions. The
+viewer loads Stable-Baselines3 ZIP checkpoints and SB3-Contrib TRPO.
+The paper's discrete SAC uses a separate PyTorch checkpoint format.
 
 ## Train on a saved viewer configuration
 
-Install the research extra with `python -m pip install ".[research]"`. Save a
-layout as `scenario.json` in the viewer. The script below trains a small PPO
-model using the same environment and seed. The observation wrapper matches
-the desktop viewer's Stable-Baselines3 checkpoint format.
+Install the research extra with `python -m pip install "cleaning-robots-gym[research]==0.1.0a2"` or use `python -m pip install ".[research]"` from the repository root.
+Save a layout as `scenario.json` in the viewer. The benchmark already
+scales the policy inputs to `[-1, 1]`.
 
 ```python
-import json
-from pathlib import Path
-
 import gymnasium as gym
 from stable_baselines3 import PPO
 
 from cleaning_robots_gym import ENV_ID
-from cleaning_robots_gym.wrappers import NormalizedBoxObservation
+from cleaning_robots_gym.utils.config import load_viewer_config
 
-saved = json.loads(Path("scenario.json").read_text(encoding="utf-8"))
-config = saved["config"]
-
-with gym.make(ENV_ID, config=config, max_episode_steps=config["max_steps"]) as env:
-    model = PPO("MlpPolicy", NormalizedBoxObservation(env), seed=saved["seed"], device="cpu")
+config, seed = load_viewer_config("scenario.json")
+with gym.make(ENV_ID, config=config) as env:
+    model = PPO("MlpPolicy", env, seed=seed, device="cpu")
     model.learn(total_timesteps=10_000)
-    model.save("ppo-scenario")
+    model.save("model")
 ```
 
-To inspect the learned policy, run
-`cleaning-robots-viewer --algorithm ppo --model ppo-scenario.zip`, then use
-**Load config** to open `scenario.json` before pressing **Play**. To compare
-two training settings, train each configuration separately and evaluate them
-with the same set of evaluation seeds.
+```bash
+cleaning-robots-viewer --config scenario.json --algorithm ppo --model model.zip
+```
+
+For direct loading in Python, pass `config_path="scenario.json"` to
+`gym.make` and call `reset(seed=...)`. Seed the action space separately
+for a reproducible random controller. The environment enforces the
+configured `max_steps` horizon.
 
 ## Paper benchmark
 
-Construct `CleaningRobots-v0` with `scenario="static"` or
+The default is the 7 × 7 dynamic preset. Passing only `grid_size` selects the static preset.
+For an explicit choice, construct `CleaningRobots-v0` with `scenario="static"` or
 `scenario="dynamic"`. Both scenarios use the paper layout and horizon
 for the selected `grid_size`. For both, the initial map seed is 2026,
 initial battery is uniform on [0, 100], and depletion after a non-Charge
@@ -90,12 +72,12 @@ dirt penalty has exponent 0.5.
 
 | Grid | Horizon | Static Move energy |
 | --- | ---: | ---: |
-| 7 × 7 | 500 | 1 |
-| 14 × 14 | 2,000 | 0.25 |
-| 20 × 20 | 4,000 | 0.1225 |
-| 25 × 25 | 6,500 | 0.0784 |
-| 40 × 40 | 10,000 | 0.03 |
-| 50 × 50 | 15,000 | 0.02 |
+| 7 Ã— 7 | 500 | 1 |
+| 14 Ã— 14 | 2,000 | 0.25 |
+| 20 Ã— 20 | 4,000 | 0.1225 |
+| 25 Ã— 25 | 6,500 | 0.0784 |
+| 40 Ã— 40 | 10,000 | 0.03 |
+| 50 Ã— 50 | 15,000 | 0.02 |
 
 | Setting | Static | Dynamic |
 | --- | ---: | ---: |
@@ -107,33 +89,94 @@ dirt penalty has exponent 0.5.
 | Charge taper floor (fraction of the base gain) | 100% | 30% |
 | Depletion cost | 300 | 1,000 |
 
-For custom scenarios, common entries in `config` include:
+## Customize the paper model
+
+Use the [Python example](../README.md#use-it-from-python) as a starting point.
+Pass `grid_size=14` for a square or `grid_size=(8, 12)` for 8 rows and
+12 columns. Each axis must have at least two cells. Put the remaining
+parameters in `config`. You can also put `scenario` and `grid_size`
+inside the same dictionary for a self-contained configuration. For instance,
+to change only the local view:
+
+```python
+import gymnasium as gym
+import cleaning_robots_gym
+
+with gym.make("CleaningRobots-v0", scenario="dynamic", grid_size=14,
+              config={"local_view_size": (5, 3)}) as env:
+    obs, info = env.reset(seed=2026)
+    print(obs[3:-2].reshape(5, 3))
+```
+
+### Observation and layout
+
+The observation has `5 + m * n` features for a window with `m` rows and
+`n` columns. The first three are row, column and battery level. The last
+two are offsets to the nearest dock, positive toward east and north.
+The simulator uses Manhattan distance and breaks ties by dock order.
+The benchmark scales all inputs to `[-1, 1]`.
+
+The default `(3, 3)` uses the checkpoint order self, N, E, S, W, NW, NE,
+SE, SW. Other windows use row-major order, from top left to bottom right.
+For an even dimension the robot occupies the upper or left middle cell.
+Cells outside the grid have the same status as obstacles. The default
+window gives 14 features. Train a new policy when changing the window.
 
 | Option | Meaning |
 | --- | --- |
 | `obstacles` | `"paper"`, a list of cells, or a random obstacle count. |
 | `docks` | A list of dock cells or a random dock count. |
 | `start_position` | `"dock"` (the first dock, default), `"random"` (any free cell), or a `(row, column)`. |
-| `dock_levels` | Resolution of the relative dock offsets: 1 to `grid_size - 1`, or `"exact"`. Defaults to 3 (less on grids smaller than 4). |
+| `dock_levels` | Offset resolution from 1 to the longest axis minus one. Use `"exact"` for unrounded offsets scaled by each axis length minus one. |
 | `obstacle_placement` | `"spread"` or `"uniform"` for random obstacle placement. |
 | `resample_obstacles`, `resample_docks` | Regenerate the corresponding random layout at reset. |
 | `movement_success_probability` | Probability that an attempted move to a free cell succeeds. |
-| `spawn_events_per_step` | Expected number of dirt events per step across cleanable cells. The rate and hotspot weights must give each cell an event probability of at most 1. |
-| `initial_battery` | A pair of bounds for the initial battery level. |
-| `resample_dirt` | Draw a new initial dirt map in every episode. |
-| `dmax`, `initial_dirt_probs`, `clean_power` | Highest dirt level, one probability per level from 0 to `dmax`, and levels removed by one Clean. |
-| `dirt_hotspots` | `(row1, col1, row2, col2, factor)` areas where new dirt is `factor` times as likely; the total rate is unchanged. |
 | `end_when_clean` | Terminate the episode once no dirt is left. Otherwise it is only truncated at `max_steps`. |
 | `max_steps` | Episode horizon, enforced by the environment. |
-| `map_seed`, `layout_seed` | Seeds for the initial dirt map and custom random layout. |
+| `map_seed`, `layout_seed` | Seeds for the initial dirt map and generated layout. The 7 Ã— 7 paper layout uses its five fixed obstacles. |
 
-The benchmark is headless. Call `reset(seed=...)` to repeat the environment
-random stream and pass the same sequence of actions to repeat a rollout.
+### Dirt and cleaning
+
+| Option | Meaning |
+| --- | --- |
+| `dmax`, `clean_power` | Maximum dirt per cell and maximum removed per Clean. Both accept positive decimals. |
+| `initial_dirt_range` | Draw continuous values uniformly between two bounds, e.g. `(0.2, 1.8)`. |
+| `initial_dirt_values`, `initial_dirt_probs` | Sample specified levels, e.g. `(0, 0.5, 2.5)` with probabilities `(0.5, 0.3, 0.2)`. With values alone, sampling is uniform. With probabilities alone, use one per integer level or four for equally spaced levels from 0 to `dmax`. |
+| `initial_dirt_levels` | Fixed `(row, column, level)` entries on cleanable cells. Unlisted cells start clean. Requires a fixed layout. |
+| `resample_dirt` | Draw a new initial map at each reset for uniform or categorical sampling. |
+| `dirt_event_probability` | Probability per cleanable cell per step, from 0 to 1. |
+| `spawn_events_per_step` | Expected events across the map per step. The simulator divides this by the cleanable cell count. |
+| `dirt_hotspots` | With the map-wide rate, use `(row1, col1, row2, col2, factor)` entries to redistribute event probabilities. Each probability must stay at most 1. |
+| `spawn_min`, `spawn_max` | Bounds of the uniform base increment. Set both to the same value for a fixed increment. |
+| `dirt_thresholds`, `dirt_weights` | Low-to-medium and medium-to-high boundaries as fractions of `dmax` (default `(0.4, 0.8)`). The four weights multiply the increment for clean, low, medium and high dirt respectively. |
+
+Choose one initial dirt method and one event rate. Set the rate to zero
+to disable new dirt. The simulator applies cleaning first, then adds
+weighted increments up to `dmax`.
+
+### Battery and reward
+
+| Option | Meaning |
+| --- | --- |
+| `capacity`, `initial_battery` | Maximum battery level and a fixed starting value or uniform bounds. The default range is zero to capacity. |
+| `move_energy`, `clean_energy`, `stay_energy` | Base consumption per action. Explicit values override the grid defaults. |
+| `energy_divisor` | Positive divisor applied to the default energy costs only. |
+| `discharge_rise`, `consumption_noise` | Extra consumption at zero battery and uniform random variation around the consumption factor. |
+| `charge_gain`, `charge_taper_start`, `charge_taper_floor` | Base gain, fraction of capacity at which charging slows, and minimum fraction of the base gain. |
+| `relocation_battery`, `relocation_cost` | Battery level and penalty after depletion on a non-Charge action. |
+| `move_cost`, `blocked_move_penalty`, `stay_cost` | Movement, additional blocked-move and waiting costs. |
+| `clean_cost`, `alpha_clean`, `waste_penalty`, `dock_clean_penalty` | Cleaning cost, weight on the fraction removed, and extra penalties for cleaning an empty cell or a dock. |
+| `charge_cost`, `full_charge_penalty`, `away_charge_penalty` | Charging cost and extra penalties for charging at full capacity or away from a dock. |
+| `alpha_global`, `remaining_exponent` | Weight and exponent of the remaining-dirt penalty after each step. |
+
+Use `render_mode="rgb_array"` for frames, `"human"` for a window, or
+`"ansi"` for text. Leave the mode unset during training. Rendering does
+not sample from the simulator or alter the transition.
 
 ## Record a rollout
 
-The README GIF comes from the browser replay of PPO on the 14 × 14 dynamic
-grid at the 20M checkpoint, training seed 8. The commands below record your
+The README GIF comes from the browser replay of PPO on the 14 Ã— 14 dynamic
+grid at the 40M checkpoint, training seed 6. The commands below record your
 own desktop Gym rollout.
 
 From the repository root, use the saved configuration and the PPO checkpoint
@@ -141,10 +184,10 @@ trained with it in the [training example](#train-on-a-saved-viewer-configuration
 
 ```bash
 python -m pip install ".[research]"
-python scripts/tools/record_video.py --config scenario.json --algorithm ppo --model_path ppo-scenario.zip --steps_per_episode 80 --gif logs/videos/preview.gif --gif_seconds 10 --gif_width 980
+python scripts/tools/record_video.py --config scenario.json --algorithm ppo --model_path model.zip --steps_per_episode 80 --gif logs/videos/preview.gif --gif_seconds 10 --gif_width 980
 ```
 
 Gymnasium's `RecordVideo` saves an MP4 in `logs/videos/`. The `--gif` option
-also saves a looping GIF and a still PNG. The recorder uses the seed in
+also saves a looping GIF and a still PNG. The recorder uses deterministic policy predictions and the seed in
 `scenario.json`. Pass `--seed` to override it. To record random actions,
 omit `--algorithm` and `--model_path`.

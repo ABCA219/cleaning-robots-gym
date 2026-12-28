@@ -2,6 +2,22 @@
 
 from numbers import Integral
 
+from cleaning_robots_gym.envs.common.defaults import LOCAL_OFFSETS
+
+
+def local_window(size):
+    """Return the window shape and offsets relative to the robot."""
+    if not isinstance(size, (tuple, list)) or len(size) != 2:
+        raise ValueError("local_view_size must be a (rows, columns) pair.")
+    rows, cols = grid_size(*size)
+    if (rows, cols) == (3, 3):
+        return (rows, cols), LOCAL_OFFSETS
+    offsets = tuple(
+        (row - (rows - 1) // 2, col - (cols - 1) // 2)
+        for row in range(rows) for col in range(cols)
+    )
+    return (rows, cols), offsets
+
 
 def grid_size(rows, cols):
     if any(isinstance(value, bool) or not isinstance(value, Integral) or value < 1

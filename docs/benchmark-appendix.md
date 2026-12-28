@@ -3,129 +3,117 @@
 [Install and customize the environment](../README.md) ·
 [Configuration reference](configuration.md)
 
-This appendix describes the evaluation protocol and summarizes the static
-controls. The training notebooks, run logs, checkpoints, and episode records
-are kept in the research archive.
+This appendix describes the dynamic benchmark: the environment preset, the
+training and evaluation protocol, and the results. The training scripts, run
+logs, and checkpoints are not part of this repository.
 
-## Static and dynamic scenarios
+```python
+import gymnasium as gym
+import cleaning_robots_gym
 
-Each algorithm is trained from scratch for each grid size. The same MDP
-interface is used throughout. The static control checks whether the robot can
-remove a fixed amount of dirt while managing its battery level. The dynamic
-scenario evaluates policies under recurring dirt, movement slips, and variable
-energy consumption.
+env = gym.make("CleaningRobots-v0", scenario="dynamic", grid_size=14)
+```
 
-| Setting | Static preset | Dynamic preset |
-| --- | --- | --- |
-| Movement | Valid moves always succeed | Valid moves succeed with probability 0.8 |
-| Dirt | Fixed initial dirt map, no new dirt | Same initial map, with 0.18 expected dirt events per step across cleanable cells |
-| Energy use | Fixed per action | Battery-level-dependent consumption with uniform multiplicative noise |
-| Charging | Up to 5 units per action at the dock | Nominal gain of 5 units, tapering above 80% capacity |
-| Depletion penalty | 300 | 1,000 |
+## Dynamic preset
 
-Both packaged presets use the same layout and action order for a given grid.
-The standard presets start the robot at the dock with a battery level sampled
-uniformly from 0 to 100. Training applies a reward multiplier of 0.01. The
-environment and evaluation summaries use raw rewards. See the [preset
-reference](configuration.md#paper-benchmark) for exact options and horizon
-settings. The scenarios change several dynamics together, so the comparison
-does not isolate the effect of an individual mechanism.
+| Setting | Value |
+| --- | --- |
+| Movement | A valid move succeeds with probability 0.8 |
+| Dirt | Fixed initial dirt map; 0.18 expected dirt events per step across cleanable cells, each adding Uniform(0, 1) times a weight of 1.0, 0.6, 0.3, or 0 for a clean, low, medium, or high cell |
+| Energy use | Grows as the battery empties (factor up to 1.25), with uniform noise of ±5% |
+| Charging | 5 units per action at a dock, tapering above 80% of capacity to 30% of the nominal gain |
+| Depletion | Relocation to the nearest dock with 5 units of battery and a penalty of 1,000 |
+| Episode start | Robot at the dock, battery level sampled from Uniform(0, 100) |
+| Episode end | Truncation at the horizon |
 
-## Preliminary static check
+Exact options are listed in the [preset reference](configuration.md#paper-benchmark).
 
-We first disabled dirt growth, movement slip, and energy variability to check
-whether a robot could clean the entire fixed map while managing its battery.
-This supported validation of the modeling and training configuration before
-running the dynamic benchmark. The archived PPO runs use ten independently
-trained seeds on each small grid. We report one greedy evaluation per seed from
-the final training model after its last update. All ten seeds are included.
-These runs use an earlier configuration and are reported on their own.
+## Benchmark instances
 
-| Grid | Final dirt (% of capacity) | Depletion events per episode | Cumulative reward (mean ± sample SD) |
-| --- | ---: | ---: | ---: |
-| 4 × 4 | 0.00 | 0.00 | -22.88 ± 2.91 |
-| 7 × 7 | 0.00 | 0.00 | -25.72 ± 6.47 |
+Every grid has one dock in the top-left corner. Its obstacle layout and initial
+dirt map are the same in every episode.
 
-The final evaluation is recorded as `final_policy`. It corresponds to the last
-row of `policy_eval.csv` in each archived run. Full-battery or greedy
-results from separate benchmark diagnostics should be interpreted under
-their own evaluation conditions.
+| Grid | Obstacles | Cleanable cells | Initial dirt | Horizon | Move energy | Clean energy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 × 7 | 5 | 43 | 36 | 500 | 0.896 | 1.792 |
+| 14 × 14 | 14 | 181 | 163 | 2,000 | 0.224 | 0.448 |
+| 20 × 20 | 28 | 371 | 357 | 4,000 | 0.110 | 0.220 |
+| 25 × 25 | 44 | 580 | 558 | 6,500 | 0.070 | 0.141 |
+| 40 × 40 | 112 | 1,487 | 1,487 | 10,000 | 0.027 | 0.054 |
+| 50 × 50 | 175 | 2,324 | 2,260 | 15,000 | 0.018 | 0.036 |
 
-## Static control across grid sizes
+## Training
 
-The larger static control uses the five grids from 14 × 14 to 50 × 50 and reports every training
-seed at the 40M checkpoint, the fixed budget endpoint. It uses that checkpoint
-rather than selecting a model by validation reward or final dirt. The runner
-writes the terminal artifact as `last_model.zip` or `last_model.pt`.
-The archived episode records identify their evaluated model as `checkpoint_40m`.
-The archived records do not establish byte-for-byte identity between those
-artifacts.
+PPO, TRPO, A2C, DQN, and discrete SAC are trained from scratch on each grid with
+ten seeds (0 to 9), for 40 million environment transitions (10 million on the
+7 × 7 grid). Each run uses eight parallel environments, separate policy and value
+(or Q) networks with two hidden layers of 128 units and tanh activation, a
+discount factor of 0.995, and a reward multiplier of 0.01. The same algorithm
+settings are used on all grids.
 
-PPO, TRPO, A2C, and SAC sample actions from their frozen policies; DQN acts
-greedily. For each learned policy, metrics are averaged over ten episodes per
-training seed and then over ten training seeds. Each baseline contributes ten
-episodes per grid. Final dirt is a percentage of cleanable grid capacity.
-Depletions count battery-depletion events per episode. Cumulative reward is
-the undiscounted sum of raw environment rewards and is comparable within the
-same grid and scenario.
+## Evaluation protocol
 
-| Grid | Method | Final dirt (%) | Depletions per episode | Mean cumulative reward |
+The final model of each run is frozen and evaluated for ten episodes with reset
+seeds 2026 to 2035. PPO, TRPO, A2C, and discrete SAC sample from their policy;
+DQN takes the action with the highest estimated value. The random policy chooses
+each of the seven actions with equal probability and uses the same reset seeds.
+
+- **Remaining dirt** is `100 × total dirt / (maximum dirt per cell × cleanable cells)`
+  at the end of the episode.
+- **Depletions** counts relocation events in an episode.
+- **Return** is the undiscounted sum of raw rewards. Compare it only within a grid,
+  because the horizons differ.
+
+For the learned policies, the ten episodes of each seed are averaged first, and
+the table reports the mean over the ten seeds, with the standard deviation over
+seeds for the remaining dirt. For the random policy, both are computed over its
+ten episodes.
+
+## Results
+
+| Grid | Policy | Remaining dirt (% of capacity) | Depletions per episode | Return |
 | --- | --- | ---: | ---: | ---: |
-| 14 × 14 | PPO | 0.04 | 0.04 | -4,487 |
-| 14 × 14 | TRPO | 0.09 | 0.02 | -3,737 |
-| 14 × 14 | A2C | 0.29 | 0.20 | -6,101 |
-| 14 × 14 | DQN | 16.00 | 9.34 | -19,275 |
-| 14 × 14 | SAC | 15.15 | 0.28 | -16,732 |
-| 14 × 14 | Sweep | 0.00 | 0.00 | -2,394 |
-| 14 × 14 | Random | 24.18 | 33.30 | -32,029 |
-| 20 × 20 | PPO | 0.22 | 0.08 | -11,431 |
-| 20 × 20 | TRPO | 0.46 | 0.01 | -11,017 |
-| 20 × 20 | A2C | 1.45 | 0.05 | -16,468 |
-| 20 × 20 | DQN | 20.97 | 10.29 | -41,620 |
-| 20 × 20 | SAC | 16.86 | 1.59 | -36,084 |
-| 20 × 20 | Sweep | 0.00 | 0.00 | -4,857 |
-| 20 × 20 | Random | 25.17 | 29.30 | -54,148 |
-| 25 × 25 | PPO | 0.25 | 0.02 | -18,925 |
-| 25 × 25 | TRPO | 0.32 | 0.07 | -16,592 |
-| 25 × 25 | A2C | 1.24 | 0.00 | -25,160 |
-| 25 × 25 | DQN | 23.81 | 3.55 | -65,477 |
-| 25 × 25 | SAC | 15.73 | 0.80 | -56,270 |
-| 25 × 25 | Sweep | 0.00 | 0.00 | -7,553 |
-| 25 × 25 | Random | 25.06 | 28.80 | -82,553 |
-| 40 × 40 | PPO | 0.41 | 0.00 | -35,841 |
-| 40 × 40 | TRPO | 0.29 | 2.47 | -32,767 |
-| 40 × 40 | A2C | 1.21 | 2.02 | -44,467 |
-| 40 × 40 | DQN | 25.60 | 10.03 | -109,712 |
-| 40 × 40 | SAC | 20.28 | 5.48 | -95,782 |
-| 40 × 40 | Sweep | 0.00 | 0.00 | -18,974 |
-| 40 × 40 | Random | 26.57 | 12.20 | -120,061 |
-| 50 × 50 | PPO | 0.66 | 1.38 | -56,054 |
-| 50 × 50 | TRPO | 2.66 | 4.79 | -63,766 |
-| 50 × 50 | A2C | 8.80 | 0.00 | -99,920 |
-| 50 × 50 | DQN | 24.64 | 10.05 | -156,715 |
-| 50 × 50 | SAC | 18.81 | 7.53 | -136,989 |
-| 50 × 50 | Sweep | 0.00 | 0.00 | -28,497 |
-| 50 × 50 | Random | 25.73 | 13.10 | -176,013 |
+| 7 × 7 | Random | 38.69 ± 1.01 | 51.10 | -57,058 |
+| 7 × 7 | PPO | 3.92 ± 0.18 | 0.02 | -2,309 |
+| 7 × 7 | TRPO | 2.55 ± 0.33 | 0.00 | -1,923 |
+| 7 × 7 | A2C | 4.41 ± 0.47 | 0.05 | -2,409 |
+| 7 × 7 | DQN | 28.65 ± 11.88 | 0.00 | -5,076 |
+| 7 × 7 | Discrete SAC | 26.38 ± 10.03 | 0.00 | -4,911 |
+| 14 × 14 | Random | 40.71 ± 1.26 | 33.80 | -58,954 |
+| 14 × 14 | PPO | 2.25 ± 0.09 | 1.47 | -8,638 |
+| 14 × 14 | TRPO | 2.30 ± 0.36 | 0.00 | -7,114 |
+| 14 × 14 | A2C | 4.53 ± 5.36 | 0.18 | -9,209 |
+| 14 × 14 | DQN | 25.58 ± 10.17 | 0.03 | -18,755 |
+| 14 × 14 | Discrete SAC | 16.98 ± 1.88 | 0.03 | -16,641 |
+| 20 × 20 | Random | 40.59 ± 1.31 | 27.70 | -78,801 |
+| 20 × 20 | PPO | 2.42 ± 0.15 | 2.12 | -16,673 |
+| 20 × 20 | TRPO | 2.65 ± 0.29 | 0.21 | -15,037 |
+| 20 × 20 | A2C | 9.57 ± 5.57 | 1.45 | -27,658 |
+| 20 × 20 | DQN | 44.94 ± 1.11 | 0.24 | -59,677 |
+| 20 × 20 | Discrete SAC | 19.47 ± 1.98 | 0.00 | -34,937 |
+| 25 × 25 | Random | 40.79 ± 1.32 | 31.60 | -115,017 |
+| 25 × 25 | PPO | 2.39 ± 0.25 | 0.38 | -23,759 |
+| 25 × 25 | TRPO | 6.94 ± 13.95 | 1.23 | -30,284 |
+| 25 × 25 | A2C | 4.53 ± 3.34 | 0.89 | -31,736 |
+| 25 × 25 | DQN | 37.88 ± 7.02 | 5.08 | -83,542 |
+| 25 × 25 | Discrete SAC | 20.88 ± 3.86 | 2.79 | -62,341 |
+| 40 × 40 | Random | 37.61 ± 1.47 | 14.40 | -140,806 |
+| 40 × 40 | PPO | 2.80 ± 0.09 | 0.12 | -43,859 |
+| 40 × 40 | TRPO | 3.05 ± 0.48 | 1.22 | -44,997 |
+| 40 × 40 | A2C | 4.88 ± 1.19 | 0.14 | -53,778 |
+| 40 × 40 | DQN | 36.95 ± 2.99 | 7.29 | -128,588 |
+| 40 × 40 | Discrete SAC | 23.57 ± 2.10 | 4.87 | -102,309 |
+| 50 × 50 | Random | 36.33 ± 1.00 | 13.60 | -200,338 |
+| 50 × 50 | PPO | 4.13 ± 3.49 | 2.46 | -75,513 |
+| 50 × 50 | TRPO | 3.28 ± 0.35 | 1.94 | -69,071 |
+| 50 × 50 | A2C | 5.44 ± 1.29 | 0.87 | -82,809 |
+| 50 × 50 | DQN | 33.51 ± 6.00 | 7.38 | -179,477 |
+| 50 × 50 | Discrete SAC | 22.70 ± 1.89 | 6.60 | -150,294 |
 
-## Dynamic reporting protocol
-
-The dynamic comparison evaluates five learned algorithms and a move-only
-random walk. All five algorithms are evaluated at the same training budget
-within a grid size. The schedule is
-10M for 7 × 7, 20M for 14 × 14 and 20 × 20, 30M for 25 × 25 and
-40 × 40, and 40M for 50 × 50. The manuscript reports the aggregate results.
-
-The aggregate results require the corresponding per-episode records,
-resolved run configurations, and checkpoint identifiers to verify seed
-counts, evaluation modes, the standard deviation calculation, and
-whether each checkpoint is the saved terminal model.
-
-Final dirt is `100 × total dirt / (maximum dirt per cell × cleanable cells)`
-at the end of the episode. Battery depletion counts relocation events, and
-episode return is the undiscounted sum of raw rewards. Compare return within
-the same grid and scenario because the episode horizons differ. The random
-walk selects movement actions only. The web viewer shows an individual recorded
-episode for each controller and grid.
+The [web viewer](https://abca219.github.io/cleaning-robots-web) shows one
+recorded episode per policy and grid: the first evaluation episode (reset seed
+2026) of the seed that leaves the least dirt in it, from the same final models as
+the table. The random policy has no training seed.
 
 ## Dock offset and observation encoding
 
@@ -139,13 +127,12 @@ $$
         \left\lceil\Delta_{\max}|\Delta|/(L-1)\right\rceil.
 $$
 
-A zero offset or an axis of length one gives zero. The policy receives
-the east and north offsets divided by $\Delta_{\max}$.
+A zero offset gives zero. The benchmark uses $\Delta_{\max}=3$, and the policy
+receives the east and north offsets divided by $\Delta_{\max}$.
 
 The 14 inputs are row, column, battery level, the nine local statuses
-(self, N, E, S, W, NW, NE, SE, SW), and the two dock offsets. On the benchmark
-grids, the position and battery features are $2(i_t-1)/(H-1)-1$,
-$2(j_t-1)/(W-1)-1$, and $2b_t/B_{\max}-1$. For each local index $v$,
-use 0 for a blocked cell, 1 for a dock, and $2+d_x$ for dirt $d_x$ in a
-cleanable cell. The encoded value is $2v/(2+D_{\max})-1$. All inputs
-lie in $[-1,1]$.
+(self, N, E, S, W, NW, NE, SE, SW), and the two dock offsets. The position and
+battery features are $2(i_t-1)/(H-1)-1$, $2(j_t-1)/(W-1)-1$, and
+$2b_t/B_{\max}-1$. For each local index $v$, use 0 for a blocked cell, 1 for a
+dock, and $2+d_x$ for dirt $d_x$ in a cleanable cell. The encoded value is
+$2v/(2+D_{\max})-1$. All inputs lie in $[-1,1]$.

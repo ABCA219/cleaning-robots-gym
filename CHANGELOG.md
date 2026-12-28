@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.0a2
 
-- Start the desktop viewer directly with manual controls and a random controller.
-- Edit dock and obstacle placement, move success probability, and dirt growth in the viewer. Save and reopen a scenario or run it from the Python example.
-- Display continuous dirt with a gradient in the desktop viewer and record rollouts from saved viewer configurations.
-- Register `CleaningRobots-v0` for the desktop and benchmark configurations. Both use the action order North, South, East, West, Clean, Charge, Stay.
-- Keep the configuration guide and benchmark appendix available with the source distribution.
+- Use the same MDP for training, desktop viewing and recording. The default is the 7 × 7 dynamic preset.
+- Load training configurations, benchmark manifests and saved viewer scenarios from JSON or YAML.
+- Configure rectangular grids, multiple docks, local observation windows, continuous dirt, battery dynamics and reward components.
+- Keep the seven-action order and the original 14-value encoding for the default 3 × 3 local window.
+- Use the paper's reward and relocation rules in the viewer. Earlier desktop configuration files require migration to the benchmark format.

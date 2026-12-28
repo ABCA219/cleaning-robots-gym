@@ -33,14 +33,13 @@ def record_rollouts(
     model = None
     if model_path is not None:
         from stable_baselines3 import A2C, DQN, PPO, SAC
-        from cleaning_robots_gym.wrappers import ContinuousToDiscreteAction, NormalizedBoxObservation
+        from cleaning_robots_gym.wrappers import ContinuousToDiscreteAction
 
         algorithms = {"a2c": A2C, "dqn": DQN, "ppo": PPO, "sac": SAC}
         if algorithm == "trpo":
             from sb3_contrib import TRPO
 
             algorithms["trpo"] = TRPO
-        env = NormalizedBoxObservation(env)
         if algorithm == "sac":
             env = ContinuousToDiscreteAction(env)
         model = algorithms[algorithm].load(str(model_path), device="cpu")
@@ -132,7 +131,7 @@ def main() -> None:
     parser.add_argument("--steps_per_episode", type=int, default=500)
     parser.add_argument("--output_dir", type=Path, default=ROOT_DIR / "logs" / "videos")
     parser.add_argument("--seed", type=int, help="Override the seed stored in the viewer config")
-    parser.add_argument("--config", type=Path, help="JSON file exported by the desktop viewer")
+    parser.add_argument("--config", type=Path, help="Training config, viewer export or benchmark manifest (JSON or YAML)")
     parser.add_argument("--algorithm", choices=["a2c", "dqn", "ppo", "sac", "trpo"])
     parser.add_argument("--model_path", type=Path)
     parser.add_argument("--gif", type=Path, help="Export a GIF and PNG preview from the longest episode")

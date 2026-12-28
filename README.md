@@ -1,49 +1,76 @@
 # Cleaning Robots Gym
 
-![Accelerated PPO web replay on the 14×14 dynamic grid with fractional dirt and episode metrics](docs/media/cleaning-robots-v0.gif)
+![Accelerated PPO web replay on the 14Ã—14 dynamic grid with fractional dirt and episode metrics](docs/media/cleaning-robots-v0.gif)
 
-*PPO web replay on the 14×14 dynamic grid at the 20-million-step checkpoint, seed 8. Trace shows recent moves during the accelerated 2,000-step episode.* [Final frame](docs/media/cleaning-robots-v0.png)
+*PPO web replay on the 14Ã—14 dynamic grid at the 40-million-step checkpoint, training seed 6. Trace shows recent moves during the accelerated 2,000-step episode.* [Final frame](docs/media/cleaning-robots-v0.png)
 
 A [Gymnasium](https://gymnasium.farama.org/) environment for a robot that navigates a grid, removes dirt, and recharges at a dock.
 
 ## Try the desktop viewer
 
-Run from the repository root with Python 3.10 or newer and Tkinter.
+Use Python 3.10 or newer with Tkinter. Install from PyPI with the command below. To install from a checkout, run `python -m pip install ".[render]"` in the repository root.
 
 ```bash
-python -m pip install ".[render]"
+python -m pip install "cleaning-robots-gym[render]==0.1.0a2"
 cleaning-robots-viewer
 ```
 
 1. Click **Play** for random actions, or select an action and click **Step**.
 2. Select **Custom layout**, set the grid size and seed, then click **Edit layout** to place the dock and obstacles. Click **Apply & reset**.
-3. Open **Dynamics** to change movement or dirt growth. The viewer starts in **Continuous** mode, where cell colours vary with the dirt level. Try changing the mean dirt increase from `0.012` to `0.03`, then click **Apply & reset**.
-4. Click **Save config** to save the layout, dynamics, and seed as `scenario.json`. Reopen it with **Load config** or run a seeded rollout from Python.
+3. Open **Dynamics** to change movement, dirt accumulation, cleaning capacity, or charging. Try increasing the expected dirt events per step from `0.18` to `0.3` and click **Apply & reset**.
+4. Use **Load config** to open your training JSON, YAML or benchmark manifest. **Save config** exports the scenario and seed for training or replay.
 
 ```bash
-python examples/custom_layout.py --config scenario.json
+cleaning-robots-viewer --config scenario.json
 ```
 
 ## Use it from Python
 
-Install the base package with `python -m pip install .`. Use `CleaningRobots-v0` with a desktop viewer config or select `scenario="static"` or `scenario="dynamic"` for the benchmark presets.
+Install the base package with `python -m pip install cleaning-robots-gym==0.1.0a2`. The viewer and training use the same simulator. The default is the 7 × 7 dynamic preset. Select `scenario="dynamic"` for the paper's model with recurring dirt or `scenario="static"` for the control. The example below changes the grid, local view, dirt dynamics, and battery.
 
 ```python
+import json
+
 import gymnasium as gym
 import cleaning_robots_gym
 
 config = {
+    "scenario": "dynamic",
+    "grid_size": (8, 12),
+    "local_view_size": (5, 3),
     "docks": [(1, 2)],
     "obstacles": [(2, 3), (3, 4)],
-    "spawn_events_per_step": 0.3,
+    "dmax": 2.5,
+    "initial_dirt_range": (0.0, 2.5),
+    "clean_power": 0.5,
+    "dirt_event_probability": 0.01,
+    "spawn_max": 0.25,
+    "capacity": 60,
+    "initial_battery": (30, 60),
+    "charge_gain": 4,
 }
 
-with gym.make("CleaningRobots-v0", scenario="dynamic", grid_size=14, config=config) as env:
+with open("scenario.json", "w", encoding="utf-8") as file:
+    json.dump(config, file, indent=2)
+
+with gym.make("CleaningRobots-v0", config=config) as env:
     observation, info = env.reset(seed=2026)
+    print(observation.shape)  # (20,) = 2 position + 1 battery + 15 cells + 2 dock offsets
     env.action_space.seed(2026)
     observation, reward, terminated, truncated, info = env.step(env.action_space.sample())
 ```
 
-Grid coordinates are 1-based `(row, column)` from the top-left. The action order is North, South, East, West, Clean, Charge, Stay. [Configuration and PPO training guide](docs/configuration.md) · [Benchmark appendix](docs/benchmark-appendix.md)
+## Replay a trained policy
 
-[Record a rollout as a GIF](docs/configuration.md#record-a-rollout) · [MIT License](LICENSE)
+Use the same configuration for [PPO training](docs/configuration.md#train-on-a-saved-viewer-configuration) and playback. Save the checkpoint as `model.zip` and run:
+
+```bash
+python -m pip install "cleaning-robots-gym[research]==0.1.0a2"
+cleaning-robots-viewer --config scenario.json --algorithm ppo --model model.zip --seed 2026
+```
+
+For a notebook run, replace `scenario.json` with `manifest.json`. The viewer samples PPO actions by default. Set `--policy-seed` to repeat action sampling and `--seed` to repeat the environment reset. The [web viewer](https://abca219.github.io/cleaning-robots-web/) plays recorded episodes. Use the desktop viewer for your own configurations and checkpoints.
+
+Grid coordinates are 1-based `(row, column)` from the top-left. The action order is North, South, East, West, Clean, Charge, Stay. [Configuration and PPO training guide](docs/configuration.md) Â· [Benchmark appendix](docs/benchmark-appendix.md)
+
+[Record a rollout as a GIF](docs/configuration.md#record-a-rollout) Â· [MIT License](LICENSE)
