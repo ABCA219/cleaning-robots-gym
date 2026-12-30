@@ -234,11 +234,11 @@ $(i_D,j_D)$. Rows increase southward. East and north offsets are
 $\Delta x_t=j_D-j_t$ and $\Delta y_t=i_t-i_D$. On an axis of length
 $L>1$, the simulator quantizes the offset $\Delta$ as follows.
 
-$$
-\delta=\operatorname{sign}(\Delta)
-        \left\lceil\Delta_{\max}|\Delta|/(L-1)\right\rceil.
-$$
+```text
+δ = sign(Δ) × ceil(Δ_max × |Δ| / (L − 1))
+```
 
+The ceiling rounds the magnitude up, and the sign preserves the direction.
 A zero offset gives zero. The benchmark uses $\Delta_{\max}=3$, and the policy
 receives the east and north offsets divided by $\Delta_{\max}$.
 
