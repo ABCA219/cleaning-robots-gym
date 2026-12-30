@@ -51,23 +51,23 @@ the policy receives only its local observation and relative dock offsets.
 | Parameter | Benchmark value |
 | --- | --- |
 | Dock and initial robot position | Top-left cell (1, 1) |
-| Local observation window | 3 x 3 |
+| Local observation window | 3 × 3 |
 | Relative dock resolution | 3 |
 | Successful valid movement | 0.8 (otherwise the robot stays in place) |
 | Maximum dirt per cleanable cell | 3 |
 | Dirt removed per Clean | Up to 1 unit |
 | Initial dirt levels and probabilities | 0, 1, 2, 3 with probabilities 0.45, 0.25, 0.20, 0.10 |
-| Layout / initial dirt map seeds | 2026 / 2026; fixed across episodes |
+| Layout and initial dirt map seeds | Base seed 2026 for each; layout and map fixed across episodes |
 | Dirt event probability per cleanable cell per step | 0.18 / number of cleanable cells |
 | Base dirt increment | Uniform(0, 1) |
 | Increment weights | Clean: 1; low: 0.6; medium: 0.3; high: 0 |
-| Dirt categories | Clean: 0; low: >0 and <1.2; medium: 1.2 to <2.4; high: 2.4 to 3 |
+| Dirt categories (d = dirt level) | Clean `d = 0`, low `0 < d < 1.2`, medium `1.2 ≤ d < 2.4`, high `2.4 ≤ d ≤ 3` |
 | Battery capacity | 100 |
 | Initial battery | Uniform(0, 100), sampled at each reset |
-| Consumption multiplier | (1 + 0.25 × (1 − battery / 100)) × Uniform(0.95, 1.05) |
+| Non-Charge consumption multiplier | `(1 + 0.25 × (1 − b / 100)) × ξ`, where `b` is the pre-action battery and `ξ` is drawn from Uniform(0.95, 1.05) |
 | Nominal charging gain | 5 per step at a dock |
 | Charging taper | Linear decrease above 80% to 30% of nominal gain at full capacity |
-| Depletion | Non-Charge action exhausts battery: relocate to nearest dock with 5 units |
+| Depletion | If a non-Charge action leaves the battery at zero, relocate to the nearest dock with 5 battery units and continue the episode |
 | Episode end | Truncation at the instance horizon |
 
 ### Reward parameters
@@ -87,9 +87,10 @@ the policy receives only its local observation and relative dock offsets.
 | Global remaining-dirt penalty exponent | 0.5 |
 | Additional blocked-move cost / Stay cost | 0 / 0 |
 
-The local cleaning reward is weighted by the amount of dirt removed divided
-by the maximum dirt per cell. After each step, the global penalty is
-`-20 * sqrt(total remaining dirt / (3 * number of cleanable cells))`.
+Cleaning a dirty cell earns `15 × dirt removed / 3 − 0.1` before the
+global penalty. Cleaning a clean cell or a dock incurs the cleaning cost
+and the corresponding extra penalty. Every action incurs the global
+penalty `−20 × sqrt(total dirt after the step / (3 × cleanable cells))`.
 The complete set of configurable options is in the
 [configuration reference](configuration.md#paper-benchmark).
 
@@ -101,7 +102,7 @@ spread layouts generated with seed 2026. Cleanable cells exclude the dock
 and obstacles. Energy values are rounded to three decimals; Stay uses one
 tenth of the base Move energy.
 
-| Grid | Obstacles | Cleanable cells | Initial dirt | Horizon | Move energy | Clean energy |
+| Grid | Obstacles | Cleanable cells | Total initial dirt | Horizon (steps) | Base Move energy | Base Clean energy |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 7 × 7 | 5 | 43 | 36 | 500 | 0.896 | 1.792 |
 | 14 × 14 | 14 | 181 | 163 | 2,000 | 0.224 | 0.448 |
@@ -118,7 +119,7 @@ tenth of the base Move energy.
 | Training seeds | 0–9 per algorithm and grid |
 | Nominal environment transitions | 10 million on 7 x 7; 40 million on all other grids |
 | Parallel environments | 8 |
-| Network architecture | Two hidden layers of 128 units each; tanh |
+| Network architecture | Separate policy and value (or Q) networks, each with two 128-unit hidden layers and tanh activations |
 | Discount factor | 0.995 |
 | Training reward multiplier | 0.01 |
 | Hardware | CPU, one PyTorch thread per run |
@@ -178,9 +179,11 @@ episodes per grid.
 
 ## Final results
 
-The table lists the numerical results underlying Figure 6 of the paper.
-Remaining dirt is shown as mean ± standard deviation in percentage
-points. Depletions and return are means.
+The table reports the Figure 6 results. For remaining dirt, the table gives
+the mean percentage of dirt capacity and its standard deviation in
+percentage points. The depletion and return columns give means. The
+table rounds return to the nearest reward unit. Figure 6 uses thousands
+of reward units.
 
 | Grid | Policy | Remaining dirt (% of capacity) | Depletions per episode | Return |
 | --- | --- | ---: | ---: | ---: |
@@ -229,26 +232,38 @@ replace the ten-seed averages. The random policy has no training seed.
 
 ## Dock offset and observation encoding
 
-Let the robot be at row $i_t$, column $j_t$, and let the dock be at
-$(i_D,j_D)$. Rows increase southward. East and north offsets are
-$\Delta x_t=j_D-j_t$ and $\Delta y_t=i_t-i_D$. On an axis of length
-$L>1$, the simulator quantizes the offset $\Delta$ as follows.
+The nearest dock minimizes Manhattan distance. Ties follow the fixed
+dock order. Let `(i_t, j_t)` be the robot's row and column and
+`(i_D, j_D)` the dock's row and column. Rows increase southward. With
+grid width `W`, height `H`, and benchmark resolution `Δ_max = 3`,
+the two offsets are computed as follows.
 
 ```text
-δ = sign(Δ) × ceil(Δ_max × |Δ| / (L − 1))
+Δx = j_D − j_t
+Δy = i_t − i_D
+δ_east  = sign(Δx) × ceil(Δ_max × |Δx| / (W − 1))
+δ_north = sign(Δy) × ceil(Δ_max × |Δy| / (H − 1))
 ```
 
-The ceiling rounds the magnitude up, and the sign preserves the direction.
-A zero offset gives zero. The benchmark uses $\Delta_{\max}=3$, and the policy
-receives the east and north offsets divided by $\Delta_{\max}$.
+The ceiling rounds the magnitude up and the sign preserves the direction.
+A zero offset gives zero. The observation receives `δ_east / Δ_max`
+and `δ_north / Δ_max`.
 
-The 14 inputs are row, column, battery level, the nine local statuses
-(self, N, E, S, W, NW, NE, SE, SW), and the two dock offsets. The position and
-battery features are $2(i_t-1)/(H-1)-1$, $2(j_t-1)/(W-1)-1$, and
-$2b_t/B_{\max}-1$. For each local index $v$, use 0 for a blocked cell, 1 for a
-dock, and $2+d_x$ for dirt $d_x$ in a cleanable cell. The encoded value is
-$2v/(2+D_{\max})-1$. All inputs lie in $[-1,1]$.
+The 3 × 3 observation has 14 features. The first three are row, column
+and current battery `b_t`. Nine local cell values follow in the order
+self, N, E, S, W, NW, NE, SE, SW. The final two are the normalized dock
+offsets. Here `B_max` is battery capacity and `D_max` is the maximum
+dirt per cell. The raw cell code `v` is 0 for a blocked cell, 1 for a dock,
+and `2 + dirt level` for a cleanable cell.
 
+```text
+row             = 2 × (i_t − 1) / (H − 1) − 1
+column          = 2 × (j_t − 1) / (W − 1) − 1
+battery         = 2 × b_t / B_max − 1
+local cell      = 2 × v / (2 + D_max) − 1
+```
+
+All 14 features lie in `[-1, 1]`.
 
 ## Reproducibility notes
 
