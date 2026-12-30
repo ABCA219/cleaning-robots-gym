@@ -15,6 +15,7 @@ def export_review(root: Path, output: Path) -> None:
         root / "docs/media/cleaning-robots-v0.gif",
         root / "docs/media/cleaning-robots-v0.png",
         root / "examples/custom_layout.py",
+        root / "examples/scenario.yaml",
         root / "scripts/tools/check_installation.py",
         root / "scripts/tools/check_distribution.py",
         root / "scripts/tools/record_video.py",

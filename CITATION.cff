@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "Please record the software version used."
 type: software
-title: "Cleaning Robots Gym"
+title: "The Cleaning Robot Gym"
 version: "0.1.0a3"
 license: MIT
 authors:

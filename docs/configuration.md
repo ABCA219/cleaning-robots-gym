@@ -8,8 +8,9 @@ shows how to edit a layout and save a scenario.
 
 ## Use one configuration for training and viewing
 
-Save the dictionary passed to `gym.make` as JSON or YAML. Include
-`scenario` and `grid_size` in that dictionary. The viewer accepts the raw
+Start with the [example YAML](../examples/scenario.yaml) or save the
+dictionary passed to `gym.make` as JSON or YAML. Use `scenario` to pick
+a preset and `grid_size` to choose the grid dimensions. The viewer accepts the raw
 mapping, a viewer export containing `config` and `seed`, or a paper
 notebook's `manifest.json` containing `config` and `stage`. The notebook's
 fixed energy and cleaning bounds are converted to scalar values. A
@@ -19,7 +20,8 @@ use a different model. Recreate those layouts with `grid_size`, `docks`
 and `obstacles`.
 
 ```bash
-cleaning-robots-viewer --config scenario.json --seed 2026
+python examples/custom_layout.py --config examples/scenario.yaml
+cleaning-robots-viewer --config examples/scenario.yaml
 cleaning-robots-viewer --config manifest.json --algorithm ppo --model last_model.zip --seed 2026
 ```
 
@@ -38,7 +40,7 @@ window and its ordering consistent with the checkpoint's training config.
 
 ## Train on a saved viewer configuration
 
-Install the research extra from the repository root with `python -m pip install ".[research]"`.
+Install the research extra from the repository root with `python -m pip install -e ".[research]"`.
 Save a layout as `scenario.json` in the viewer. The benchmark already
 scales the policy inputs to `[-1, 1]`.
 
@@ -60,10 +62,20 @@ with gym.make(ENV_ID, config=config) as env:
 cleaning-robots-viewer --config scenario.json --algorithm ppo --model model.zip
 ```
 
-For direct loading in Python, pass `config_path="scenario.json"` to
-`gym.make` and call `reset(seed=...)`. Seed the action space separately
-for a reproducible random controller. The environment enforces the
-configured `max_steps` horizon.
+For direct loading in Python, pass `config_path` to `gym.make`.
+
+```python
+import gymnasium as gym
+from cleaning_robots_gym import ENV_ID
+
+with gym.make(ENV_ID, config_path="examples/scenario.yaml") as env:
+    obs, info = env.reset(seed=2026)
+```
+
+Pass a seed to `reset` to repeat the initial state, and seed the action
+space to repeat random actions. To reuse the seed stored in the file,
+use `load_viewer_config` as in the training example. The environment
+enforces the configured `max_steps` horizon.
 
 ## Paper benchmark
 
@@ -77,12 +89,12 @@ dirt penalty has exponent 0.5.
 
 | Grid | Horizon | Static Move energy |
 | --- | ---: | ---: |
-| 7 Ã— 7 | 500 | 1 |
-| 14 Ã— 14 | 2,000 | 0.25 |
-| 20 Ã— 20 | 4,000 | 0.1225 |
-| 25 Ã— 25 | 6,500 | 0.0784 |
-| 40 Ã— 40 | 10,000 | 0.03 |
-| 50 Ã— 50 | 15,000 | 0.02 |
+| 7 x 7 | 500 | 1 |
+| 14 x 14 | 2,000 | 0.25 |
+| 20 x 20 | 4,000 | 0.1225 |
+| 25 x 25 | 6,500 | 0.0784 |
+| 40 x 40 | 10,000 | 0.03 |
+| 50 x 50 | 15,000 | 0.02 |
 
 | Setting | Static | Dynamic |
 | --- | ---: | ---: |
@@ -138,7 +150,7 @@ window gives 14 features. Train a new policy when changing the window.
 | `movement_success_probability` | Probability that an attempted move to a free cell succeeds. |
 | `end_when_clean` | Terminate the episode once no dirt is left. Otherwise it is only truncated at `max_steps`. |
 | `max_steps` | Episode horizon, enforced by the environment. |
-| `map_seed`, `layout_seed` | Seeds for the initial dirt map and generated layout. The 7 Ã— 7 paper layout uses its five fixed obstacles. |
+| `map_seed`, `layout_seed` | Seeds for the initial dirt map and generated layout. The 7 x 7 paper layout uses its five fixed obstacles. |
 
 ### Dirt and cleaning
 
@@ -180,7 +192,7 @@ not sample from the simulator or alter the transition.
 
 ## Record a rollout
 
-The README GIF comes from the browser replay of PPO on the 14 Ã— 14 dynamic
+The README GIF comes from the browser replay of PPO on the 14 x 14 dynamic
 grid at the 40M checkpoint, training seed 6. The commands below record your
 own desktop Gym rollout.
 
@@ -188,7 +200,7 @@ From the repository root, use the saved configuration and the PPO checkpoint
 trained with it in the [training example](#train-on-a-saved-viewer-configuration).
 
 ```bash
-python -m pip install ".[research]"
+python -m pip install -e ".[research]"
 python scripts/tools/record_video.py --config scenario.json --algorithm ppo --model_path model.zip --steps_per_episode 80 --gif logs/videos/preview.gif --gif_seconds 10 --gif_width 980
 ```
 
